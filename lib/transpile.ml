@@ -8,6 +8,7 @@ open Shader
 
 type backend =
   | GLSL
+  | GLSL_ES
   | WGSL
 
 let float_lit (f : float) : string =
@@ -33,6 +34,9 @@ let p_mul = 8
 let p_unary = 9
 let p_post = 10
 let paren ~prec ~min_prec s = if prec < min_prec then "(" ^ s ^ ")" else s
+(* avoid emitting "--x" which GLSL lexes as decrement *)
+let unary_minus_guard s =
+  if String.length s > 0 && s.[0] = '-' then " " ^ s else s
 let filter_varys varys = List.filter (fun (_, name) -> name <> "gl_Position") varys
 
 (* ================================================================== *)
@@ -55,14 +59,18 @@ module Glsl = struct
     | Expr.Fmul (a, b) -> paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
     | Expr.Fdiv (a, b) ->
       paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
-    | Expr.Fneg a -> paren ~prec:p_unary ~min_prec ("-" ^ go (p_unary + 1) a)
+    | Expr.Fneg a ->
+      paren ~prec:p_unary ~min_prec
+        ("-" ^ unary_minus_guard (go (p_unary + 1) a))
     | Expr.Iadd (a, b) -> paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go p_add b)
     | Expr.Isub (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
     | Expr.Imul (a, b) -> paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
     | Expr.Idiv (a, b) ->
       paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
-    | Expr.Ineg a -> paren ~prec:p_unary ~min_prec ("-" ^ go (p_unary + 1) a)
+    | Expr.Ineg a ->
+      paren ~prec:p_unary ~min_prec
+        ("-" ^ unary_minus_guard (go (p_unary + 1) a))
     | Expr.Flt (a, b) ->
       paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " < " ^ go (p_rel + 1) b)
     | Expr.Fle (a, b) ->
@@ -132,6 +140,7 @@ module Glsl = struct
     | Expr.V3x v -> go p_post v ^ ".x"
     | Expr.V3y v -> go p_post v ^ ".y"
     | Expr.V3z v -> go p_post v ^ ".z"
+    | Expr.V3xy v -> go p_post v ^ ".xy"
     | Expr.V4x v -> go p_post v ^ ".x"
     | Expr.V4y v -> go p_post v ^ ".y"
     | Expr.V4z v -> go p_post v ^ ".z"
@@ -281,10 +290,22 @@ module Glsl = struct
   ;;
 
   (* ----- emit whole vertex shader ----- *)
-  let emit_vertex (sh : (Shader.vertex_stage, _, _, _) Shader.t) : string =
+  let emit_es_precision () =
+    "precision highp float;\n\
+     precision highp int;\n\
+     precision highp sampler2D;\n\
+     precision highp sampler3D;\n\
+     precision highp samplerCube;\n\
+     precision highp sampler2DShadow;\n\n"
+  ;;
+
+  let emit_vertex ~es (sh : (Shader.vertex_stage, _, _, _) Shader.t) : string =
     let b = Buffer.create 4096 in
     let addf fmt = Printf.ksprintf (Buffer.add_string b) fmt in
-    addf "#version 330 core\n\n";
+    if es then
+      addf "#version 300 es\n\n%s" (emit_es_precision ())
+    else
+      addf "#version 330 core\n\n";
     let location = ref 0 in
     List.iter
       (fun (Any typ, name) ->
@@ -304,10 +325,13 @@ module Glsl = struct
   ;;
 
   (* ----- emit whole fragment shader ----- *)
-  let emit_fragment (sh : (Shader.fragment_stage, _, _, _) Shader.t) : string =
+  let emit_fragment ~es (sh : (Shader.fragment_stage, _, _, _) Shader.t) : string =
     let b = Buffer.create 4096 in
     let addf fmt = Printf.ksprintf (Buffer.add_string b) fmt in
-    addf "#version 330 core\n\n";
+    if es then
+      addf "#version 300 es\n\n%s" (emit_es_precision ())
+    else
+      addf "#version 330 core\n\n";
     List.iter
       (fun (Any typ, name) -> addf "in %s %s;\n" (Types.glsl_name typ) name)
       (filter_varys sh.varys);
@@ -333,6 +357,7 @@ module Wgsl = struct
   type scope =
     { attrs : string list
     ; unifs : string list (* non-sampler uniforms inside struct Uniforms *)
+    ; bool_unifs : string list
     ; varys : string list
     ; outs : string list
     ; is_vertex : bool
@@ -363,6 +388,8 @@ module Wgsl = struct
     then "output.position"
     else if List.mem name scope.attrs
     then "input." ^ name
+    else if List.mem name scope.bool_unifs
+    then "(uniforms." ^ name ^ " != 0u)"
     else if List.mem name scope.unifs
     then "uniforms." ^ name
     else if List.mem name scope.varys
@@ -395,6 +422,7 @@ module Wgsl = struct
     | Expr.V3x a -> uses_inverse_expr a
     | Expr.V3y a -> uses_inverse_expr a
     | Expr.V3z a -> uses_inverse_expr a
+    | Expr.V3xy a -> uses_inverse_expr a
     | Expr.V4x a -> uses_inverse_expr a
     | Expr.V4y a -> uses_inverse_expr a
     | Expr.V4z a -> uses_inverse_expr a
@@ -579,7 +607,9 @@ module Wgsl = struct
     let go : type b. int -> b Expr.t -> string = fun p x -> expr ~min_prec:p scope x in
     let go0 : type b. b Expr.t -> string = fun x -> expr scope x in
     match e with
-    | Expr.Float_const f -> float_lit f
+    (* the `f` suffix makes literals concrete f32; bare literals are
+       AbstractFloat and naga rejects them in non-const-expressions *)
+    | Expr.Float_const f -> float_lit f ^ "f"
     | Expr.Int_const i -> string_of_int i
     | Expr.UInt_const i -> string_of_int i ^ "u"
     | Expr.Bool_const b -> if b then "true" else "false"
@@ -590,14 +620,18 @@ module Wgsl = struct
     | Expr.Fmul (a, b) -> paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
     | Expr.Fdiv (a, b) ->
       paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
-    | Expr.Fneg a -> paren ~prec:p_unary ~min_prec ("-" ^ go (p_unary + 1) a)
+    | Expr.Fneg a ->
+      paren ~prec:p_unary ~min_prec
+        ("-" ^ unary_minus_guard (go (p_unary + 1) a))
     | Expr.Iadd (a, b) -> paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go p_add b)
     | Expr.Isub (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
     | Expr.Imul (a, b) -> paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
     | Expr.Idiv (a, b) ->
       paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
-    | Expr.Ineg a -> paren ~prec:p_unary ~min_prec ("-" ^ go (p_unary + 1) a)
+    | Expr.Ineg a ->
+      paren ~prec:p_unary ~min_prec
+        ("-" ^ unary_minus_guard (go (p_unary + 1) a))
     | Expr.Flt (a, b) ->
       paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " < " ^ go (p_rel + 1) b)
     | Expr.Fle (a, b) ->
@@ -660,6 +694,7 @@ module Wgsl = struct
     | Expr.V3x v -> go p_post v ^ ".x"
     | Expr.V3y v -> go p_post v ^ ".y"
     | Expr.V3z v -> go p_post v ^ ".z"
+    | Expr.V3xy v -> go p_post v ^ ".xy"
     | Expr.V4x v -> go p_post v ^ ".x"
     | Expr.V4y v -> go p_post v ^ ".y"
     | Expr.V4z v -> go p_post v ^ ".z"
@@ -861,7 +896,7 @@ module Wgsl = struct
     Buffer.contents b
   ;;
 
-  let emit_uniforms b unifs =
+  let emit_uniforms b ~group unifs =
     let data_unifs, tex_unifs = List.partition (fun (t, _) -> not (is_sampler t)) unifs in
     let binding = ref 0 in
     if data_unifs <> []
@@ -876,7 +911,8 @@ module Wgsl = struct
       Buffer.add_string
         b
         (Printf.sprintf
-           "@group(0) @binding(%d) var<uniform> uniforms: Uniforms;\n"
+           "@group(%d) @binding(%d) var<uniform> uniforms: Uniforms;\n"
+           group
            !binding);
       incr binding);
     List.iter
@@ -884,7 +920,8 @@ module Wgsl = struct
          Buffer.add_string
            b
            (Printf.sprintf
-              "@group(0) @binding(%d) var %s: %s;\n"
+              "@group(%d) @binding(%d) var %s: %s;\n"
+              group
               !binding
               n
               (Types.wgsl_name typ));
@@ -893,12 +930,21 @@ module Wgsl = struct
          | Some sk ->
            Buffer.add_string
              b
-             (Printf.sprintf "@group(0) @binding(%d) var %s_sampler: %s;\n" !binding n sk);
+             (Printf.sprintf "@group(%d) @binding(%d) var %s_sampler: %s;\n" group !binding n sk);
            incr binding
          | None -> ())
       tex_unifs;
     if data_unifs <> [] || tex_unifs <> [] then Buffer.add_string b "\n";
-    List.map snd data_unifs
+    let data_names = List.map snd data_unifs in
+    let bool_names =
+      List.filter_map
+        (fun (Any typ, n) ->
+           match typ with
+           | Types.Bool -> Some n
+           | _ -> None)
+        data_unifs
+    in
+    data_names, bool_names
   ;;
 
   (* ----- vertex shader ----- *)
@@ -909,7 +955,7 @@ module Wgsl = struct
     if sh.attrs <> []
     then Buffer.add_string b (emit_location_struct "VertexInput" sh.attrs);
     Buffer.add_string b (emit_vertex_output_struct varys_no_pos);
-    let data_unif_names = emit_uniforms b sh.unifs in
+    let data_unif_names, bool_unif_names = emit_uniforms b ~group:0 sh.unifs in
     if List.exists uses_inverse_stmt sh.body then Buffer.add_string b mat4_inverse_helper;
     if sh.attrs <> []
     then addf "@vertex\nfn main(input: VertexInput) -> VertexOutput {\n"
@@ -918,6 +964,7 @@ module Wgsl = struct
     let scope =
       { attrs = List.map snd sh.attrs
       ; unifs = data_unif_names
+      ; bool_unifs = bool_unif_names
       ; varys = List.map snd varys_no_pos
       ; outs = []
       ; is_vertex = true
@@ -937,7 +984,7 @@ module Wgsl = struct
     then Buffer.add_string b (emit_location_struct "FragmentInput" varys_no_pos);
     if sh.outs <> []
     then Buffer.add_string b (emit_location_struct "FragmentOutput" sh.outs);
-    let data_unif_names = emit_uniforms b sh.unifs in
+    let data_unif_names, bool_unif_names = emit_uniforms b ~group:1 sh.unifs in
     if List.exists uses_inverse_stmt sh.body then Buffer.add_string b mat4_inverse_helper;
     let params = if varys_no_pos <> [] then "input: FragmentInput" else "" in
     let ret = if sh.outs <> [] then " -> FragmentOutput" else "" in
@@ -946,6 +993,7 @@ module Wgsl = struct
     let scope =
       { attrs = []
       ; unifs = data_unif_names
+      ; bool_unifs = bool_unif_names
       ; varys = List.map snd varys_no_pos
       ; outs = List.map snd sh.outs
       ; is_vertex = false
@@ -1025,7 +1073,8 @@ let compile_vertex ?(backend = GLSL) (sh : (Shader.vertex_stage, _, _, _) Shader
   : string
   =
   match backend with
-  | GLSL -> Glsl.emit_vertex sh
+  | GLSL -> Glsl.emit_vertex ~es:false sh
+  | GLSL_ES -> Glsl.emit_vertex ~es:true sh
   | WGSL -> Wgsl.emit_vertex sh
 ;;
 
@@ -1033,7 +1082,8 @@ let compile_fragment ?(backend = GLSL) (sh : (Shader.fragment_stage, _, _, _) Sh
   : string
   =
   match backend with
-  | GLSL -> Glsl.emit_fragment sh
+  | GLSL -> Glsl.emit_fragment ~es:false sh
+  | GLSL_ES -> Glsl.emit_fragment ~es:true sh
   | WGSL -> Wgsl.emit_fragment sh
 ;;
 

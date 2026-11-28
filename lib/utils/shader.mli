@@ -10,7 +10,7 @@ type ('stage, 'inputs, 'varyings, 'outputs) t = {
   unifs : (any_typ * string) list;
   varys : (any_typ * string) list;
   outs : (any_typ * string) list;
-  body : unit Stmt.stmt list;
+  body : 'stage Stmt.stmt list;
 }
 
 type ('stage, 'inputs, 'varyings, 'outputs) shader =
@@ -24,5 +24,5 @@ val with_attribute : string -> 'a Types.t -> (vertex_stage, 'i, 'v, 'o) builder 
 val with_uniform : string -> 'a Types.t -> ('s, 'i, 'v, 'o) builder -> ('s, 'i, 'v, 'o) builder * 'a Stmt.ref_
 val with_varying : string -> 'a Types.t -> ('s, 'i, 'v, 'o) builder -> ('s, 'i, 'a * 'v, 'o) builder * 'a Stmt.ref_
 val with_output : string -> 'a Types.t -> (fragment_stage, 'i, 'v, 'o) builder -> (fragment_stage, 'i, 'v, 'a * 'o) builder * 'a Stmt.ref_
-val vertex_body : (vertex_stage, 'i, 'v, unit) builder -> (Types.vec4 Stmt.ref_ -> unit Stmt.stmt list) -> (vertex_stage, 'i, 'v, unit) shader
-val fragment_body : (fragment_stage, unit, 'v, 'o) builder -> unit Stmt.stmt list -> (fragment_stage, unit, 'v, 'o) shader
+val vertex_body : (vertex_stage, 'i, 'v, unit) builder -> (Types.vec4 Stmt.ref_ -> vertex_stage Stmt.stmt list) -> (vertex_stage, 'i, 'v, unit) shader
+val fragment_body : (fragment_stage, unit, 'v, 'o) builder -> fragment_stage Stmt.stmt list -> (fragment_stage, unit, 'v, 'o) shader

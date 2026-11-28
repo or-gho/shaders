@@ -70,10 +70,10 @@ let make_vertex_shader () =
   let vb, mvp      = Vertex.uniform   "mvp"      Ty.mat4 vb in
   let vb, v_color  = Vertex.varying   "v_color"  Ty.vec3 vb in
   Vertex.body vb (fun gl_position ->
-    [ S.assign v_color (S.read color)
+    [ S.assign v_color color
     ; S.assign gl_position
-        (E.mat4_mul_vec4 (S.read mvp)
-           (E.vec4_of_vec3 (S.read position) (E.float 1.0)))
+        (E.mat4_mul_vec4 mvp
+           (E.vec4_of_vec3 position (E.float 1.0)))
     ])
 
 let make_fragment_shader () =
@@ -81,7 +81,7 @@ let make_fragment_shader () =
   let fb, v_color    = Fragment.varying "v_color"    Ty.vec3 fb in
   let fb, frag_color = Fragment.output  "frag_color" Ty.vec4 fb in
   Fragment.body fb
-    [ S.assign frag_color (E.vec4_of_vec3 (S.read v_color) (E.float 1.0)) ]
+    [ S.assign frag_color (E.vec4_of_vec3 v_color (E.float 1.0)) ]
 
 (* ------------------------------------------------------------------ *)
 (* Face colours (r, g, b)                                              *)

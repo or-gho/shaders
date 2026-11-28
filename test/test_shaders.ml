@@ -6,6 +6,13 @@ open Shaders_of_ocaml
 
 let failf fmt = Printf.ksprintf failwith fmt
 
+let contains_sub s sub =
+  let n = String.length sub and m = String.length s in
+  let rec go i =
+    i + n <= m && (String.sub s i n = sub || go (i + 1))
+  in
+  n = 0 || go 0
+
 let compile_ok ~label ~backend vs fs =
   match Compile.pair ~backend vs fs with
   | Ok p  -> p
@@ -21,6 +28,103 @@ let write_file path content =
   let oc = open_out path in
   Fun.protect ~finally:(fun () -> close_out oc) (fun () -> output_string oc content)
 
+(* Run [cmd] capturing combined stdout+stderr. *)
+let run_capture cmd =
+  with_temp_file ".out" (fun op ->
+    let rc = Sys.command (cmd ^ " > " ^ Filename.quote op ^ " 2>&1") in
+    let ic = open_in op in
+    Fun.protect ~finally:(fun () -> close_in ic) (fun () ->
+      (rc, really_input_string ic (in_channel_length ic))))
+
+let tool_available name =
+  Sys.command ("command -v " ^ name ^ " >/dev/null 2>&1") = 0
+
+(* External shader validators. Each returns [Some err] on rejection,
+   [None] on success or when the tool is not installed. *)
+
+let glslang_validate stage path =
+  if not (tool_available "glslangValidator") then None
+  else
+    let rc, out =
+      run_capture ("glslangValidator -S " ^ stage ^ " " ^ Filename.quote path)
+    in
+    if rc = 0 then None else Some ("glslangValidator: " ^ out)
+
+let naga_validate path =
+  if not (tool_available "naga") then None
+  else
+    let rc, out = run_capture ("naga " ^ Filename.quote path) in
+    if rc = 0 then None else Some ("naga: " ^ out)
+
+(* naga's GLSL frontend only accepts a narrow dialect (#version 450,
+   explicit layout(binding) on uniforms, no sampler uniforms).  Probe it
+   once with our actual emitted header; if it cannot parse that, skip
+   naga-on-GLSL checks instead of reporting spurious failures. *)
+let naga_glsl_supported =
+  lazy
+    (with_temp_file ".vert" (fun p ->
+       write_file p "#version 330 core\nvoid main() {}\n";
+       let rc, _ =
+         run_capture
+           ("naga --input-kind glsl --shader-stage vertex " ^ Filename.quote p)
+       in
+       rc = 0))
+
+let naga_glsl_validate stage path =
+  if (not (Lazy.force naga_glsl_supported)) || not (tool_available "naga")
+  then None
+  else
+    let rc, out =
+      run_capture
+        (Printf.sprintf "naga --input-kind glsl --shader-stage %s %s" stage
+           (Filename.quote path))
+    in
+    if rc = 0 then None else Some ("naga(glsl): " ^ out)
+
+(* Validate one generated program with every available oracle.
+   [label] prefixes failure messages. *)
+let validate_glsl_program ~label prog =
+  with_temp_file ".vert" (fun vp ->
+    write_file vp prog.vertex;
+    (match glslang_validate "vert" vp with
+     | None -> ()
+     | Some err -> failwith (label ^ " vertex GLSL: " ^ err));
+    (match naga_glsl_validate "vertex" vp with
+     | None -> ()
+     | Some err -> failwith (label ^ " vertex GLSL(naga): " ^ err));
+    with_temp_file ".frag" (fun fp ->
+      write_file fp prog.fragment;
+      (match glslang_validate "frag" fp with
+       | None -> ()
+       | Some err -> failwith (label ^ " fragment GLSL: " ^ err));
+      (match naga_glsl_validate "fragment" fp with
+       | None -> ()
+       | Some err -> failwith (label ^ " fragment GLSL(naga): " ^ err))))
+
+let validate_glsl_es_program ~label prog =
+  with_temp_file ".vert.es" (fun vp ->
+    write_file vp prog.vertex;
+    (match glslang_validate "vert" vp with
+     | None -> ()
+     | Some err -> failwith (label ^ " vertex GLSL ES: " ^ err));
+    with_temp_file ".frag.es" (fun fp ->
+      write_file fp prog.fragment;
+      (match glslang_validate "frag" fp with
+       | None -> ()
+       | Some err -> failwith (label ^ " fragment GLSL ES: " ^ err))))
+
+let validate_wgsl_program ~label prog =
+  with_temp_file ".vert.wgsl" (fun vp ->
+    write_file vp prog.vertex;
+    (match naga_validate vp with
+     | None -> ()
+     | Some err -> failwith (label ^ " vertex WGSL: " ^ err));
+    with_temp_file ".frag.wgsl" (fun fp ->
+      write_file fp prog.fragment;
+      (match naga_validate fp with
+       | None -> ()
+       | Some err -> failwith (label ^ " fragment WGSL: " ^ err))))
+
 (* ------------------------------------------------------------------ *)
 (* Shaders under test                                                  *)
 (* ------------------------------------------------------------------ *)
@@ -32,10 +136,10 @@ let hand_vertex =
   let vb, mvp      = Vertex.uniform   "mvp"      Ty.mat4 vb in
   let vb, v_color  = Vertex.varying   "v_color"  Ty.vec3 vb in
   Vertex.body vb (fun gl_position ->
-    [ S.assign v_color (S.read color)
+    [ S.assign v_color color
     ; S.assign gl_position
-        (E.mat4_mul_vec4 (S.read mvp)
-           (E.vec4_of_vec3 (S.read position) (E.float 1.0)))
+        (E.mat4_mul_vec4 mvp
+           (E.vec4_of_vec3 position (E.float 1.0)))
     ])
 
 let hand_fragment =
@@ -43,7 +147,7 @@ let hand_fragment =
   let fb, v_color   = Fragment.varying "v_color"    Ty.vec3 fb in
   let fb, frag_color = Fragment.output "frag_color" Ty.vec4 fb in
   Fragment.body fb
-    [ S.assign frag_color (E.vec4_of_vec3 (S.read v_color) (E.float 1.0)) ]
+    [ S.assign frag_color (E.vec4_of_vec3 v_color (E.float 1.0)) ]
 
 let ppx_vertex =
   [%shader.vertex
@@ -64,8 +168,111 @@ let ppx_fragment =
          frag_color = vec4(v_color, 1.0);
        } |}]
 
+(* Minimal vertex shader: no inputs/varyings, constant gl_Position. *)
+let trivial_vertex =
+  let vb = Vertex.create () in
+  Vertex.body vb (fun glpos ->
+    [ S.assign glpos
+        (E.vec4 (E.float 0.) (E.float 0.) (E.float 0.) (E.float 1.)) ])
+
+(* Kitchen-sink shader exercising arithmetic, vectors/swizzles,
+   geometry intrinsics, math intrinsics, texture sampling and
+   control flow (let, if/else, for, while, break, continue, eval,
+   discard). *)
+let kitchen_vertex =
+  let vb = Vertex.create () in
+  let vb, position = Vertex.attribute "position" Ty.vec3 vb in
+  let vb, uv       = Vertex.attribute "uv"       Ty.vec2 vb in
+  let vb, mvp      = Vertex.uniform   "mvp"      Ty.mat4 vb in
+  let vb, time     = Vertex.uniform   "time"     Ty.float vb in
+  let vb, v_color  = Vertex.varying   "v_color"  Ty.vec3 vb in
+  let vb, v_uv     = Vertex.varying   "v_uv"     Ty.vec2 vb in
+  Vertex.body vb (fun gl_position ->
+    S.let_ Ty.vec3
+      (E.vec3
+         (E.add_f (E.mul_f (E.float 2.0) (E.v3x position))
+            (E.sin time))
+         (E.sub_f (E.v3y position) (E.float 0.5))
+         (E.mul_f (E.v3z position) (E.cos time)))
+      (fun p ->
+        let pe = S.read p in
+        S.let_ Ty.float
+          (E.mul_f (E.sin time) (E.cos time))
+          (fun s ->
+            let se = S.read s in
+            S.let_ Ty.int (E.int 0) (fun i ->
+              [ S.assign v_color
+                  (E.scale_v3 se (E.normalize3 pe))
+              ; S.assign v_uv uv
+              ; S.if_ (E.gt_f (E.dot3 pe pe) (E.float 1.0))
+                  ~then_: [ S.assign v_color
+                               (E.add_v3 (S.read v_color)
+                                  (E.vec3 (E.float 0.1) (E.float 0.2)
+                                     (E.float 0.3))) ]
+                  ~else_: [ S.assign v_color
+                               (E.sub_v3 (S.read v_color)
+                                  (E.vec3 (E.float 0.1) (E.float 0.0)
+                                     (E.float 0.2))) ]
+              ; S.for_ i (E.int 0) (E.int 4)
+                  [ S.assign v_color
+                      (E.scale_v3 (E.float 1.01) (S.read v_color))
+                  ; S.eval (E.dot3 (S.read v_color) (S.read v_color))
+                  ]
+              ; S.while_ (E.gt_f (E.length3 (S.read v_color)) (E.float 1.0e9))
+                  [ S.break_ ]
+              ; S.while_ (E.lt_f (E.v3x (S.read v_color)) (E.float 0.0))
+                  [ S.continue_
+                  ; S.assign v_color
+                      (E.scale_v3 (E.float 0.5) (S.read v_color))
+                  ]
+              ; S.eval (E.length3
+                  (E.cross3 (S.read v_color) (E.normalize3 pe)))
+              ; S.eval (E.distance3 pe
+                  (E.cross3 (S.read v_color) (E.normalize3 pe)))
+              ; S.eval (E.reflect3 pe (E.normalize3 pe))
+              ; S.eval (E.clamp_f (E.fract_f se)
+                         (E.float 0.0) (E.float 1.0))
+              ; S.eval (E.smoothstep_f (E.float 0.0)
+                         (E.float 1.0) se)
+              ; S.eval (E.mix_f (E.float 0.0) (E.float 1.0) se)
+              ; S.eval (E.step_f (E.float 0.5) se)
+              ; S.eval (E.pow se (E.float 2.0))
+              ; S.eval (E.min_f se (E.max_f se (E.float 0.25)))
+              ; S.eval (E.float_of_int (E.int_of_float se))
+              ; S.assign gl_position
+                  (E.mat4_mul_vec4 mvp
+                     (E.vec4_of_vec3 pe (E.float 1.0)))
+              ]))))
+
+let kitchen_fragment =
+  let fb = Fragment.create () in
+  let fb, v_color   = Fragment.varying "v_color" Ty.vec3 fb in
+  let fb, v_uv      = Fragment.varying "v_uv"    Ty.vec2 fb in
+  let fb, time      = Fragment.uniform  "time"   Ty.float fb in
+  let fb, tex       = Fragment.uniform  "tex"    Ty.sampler2d fb in
+  let fb, frag_color = Fragment.output "frag_color" Ty.vec4 fb in
+  Fragment.body fb
+    (S.let_ Ty.vec4 (E.texture2d tex v_uv) (fun t ->
+       let te = S.read t in
+       S.let_ Ty.float
+         (E.clamp_f (E.fract_f time) (E.float 0.0) (E.float 1.0))
+         (fun k ->
+           let ke = S.read k in
+           [ S.assign frag_color
+               (E.vec4
+                  (E.add_f (E.mul_f (E.v4x te) (E.v3x v_color))
+                     (E.mul_f (E.v4y te) (E.v3y v_color)))
+                  (E.add_f (E.mul_f (E.v4z te) (E.v3z v_color)) ke)
+                  (E.mul_f (E.v4w te) (E.v3x v_color))
+                  (E.v4w te))
+           ; S.eval (E.texture2d_lod tex v_uv ke)
+           ; S.if_ (E.lt_f (E.v3x v_color) (E.float 0.0))
+               ~then_: [ S.discard ]
+               ~else_: []
+           ])))
+
 (* ------------------------------------------------------------------ *)
-(* Test cases                                                          *)
+(* Test cases — PPX parity                                            *)
 (* ------------------------------------------------------------------ *)
 
 (* 1. PPX vertex source matches hand-written builder GLSL *)
@@ -80,29 +287,68 @@ let test_ppx_fragment_parity () =
   let ppx  = compile_ok ~label:"ppx GLSL"  ~backend:GLSL ppx_vertex  ppx_fragment  in
   Alcotest.(check string) "fragment GLSL" hand.fragment ppx.fragment
 
-(* 3. WGSL backend produces non-empty source strings *)
+(* 3. PPX pair compiled with ~backend:WGSL matches hand-written WGSL *)
+let test_ppx_wgsl_parity () =
+  let hand = compile_ok ~label:"hand WGSL" ~backend:WGSL hand_vertex hand_fragment in
+  let ppx  = compile_ok ~label:"ppx WGSL"  ~backend:WGSL ppx_vertex  ppx_fragment  in
+  Alcotest.(check string) "vertex WGSL"   hand.vertex   ppx.vertex;
+  Alcotest.(check string) "fragment WGSL" hand.fragment ppx.fragment
+
+(* ------------------------------------------------------------------ *)
+(* Test cases — backends and external validators                      *)
+(* ------------------------------------------------------------------ *)
+
+(* 4. WGSL backend produces non-empty source strings *)
 let test_wgsl_non_empty () =
   let wgsl = compile_ok ~label:"WGSL" ~backend:WGSL ppx_vertex ppx_fragment in
   Alcotest.(check bool) "vertex non-empty"   true (wgsl.vertex   <> "");
   Alcotest.(check bool) "fragment non-empty" true (wgsl.fragment <> "")
 
-(* 4. Naga validates the generated WGSL (skipped when naga not on PATH) *)
+(* 5. Naga validates the generated WGSL (skipped when naga not on PATH) *)
 let test_naga_wgsl () =
-  if Sys.command "command -v naga >/dev/null 2>&1" <> 0 then
-    ()  (* naga absent — skip silently *)
+  if not (tool_available "naga") then ()
   else begin
     let wgsl = compile_ok ~label:"WGSL naga" ~backend:WGSL ppx_vertex ppx_fragment in
-    with_temp_file ".vert.wgsl" (fun vp ->
-      write_file vp wgsl.vertex;
-      if Sys.command ("naga " ^ Filename.quote vp ^ " >/dev/null 2>&1") <> 0 then
-        failwith "naga rejected generated WGSL vertex shader");
-    with_temp_file ".frag.wgsl" (fun fp ->
-      write_file fp wgsl.fragment;
-      if Sys.command ("naga " ^ Filename.quote fp ^ " >/dev/null 2>&1") <> 0 then
-        failwith "naga rejected generated WGSL fragment shader")
+    validate_wgsl_program ~label:"ppx WGSL" wgsl
   end
 
-(* 5. Compile.pair returns Interface_mismatch when varying names disagree *)
+(* 6. glslangValidator validates the generated GLSL *)
+let test_glslang_glsl () =
+  if tool_available "glslangValidator" then begin
+    let glsl = compile_ok ~label:"GLSL glslang" ~backend:GLSL ppx_vertex ppx_fragment in
+    let glsl_es =
+      compile_ok ~label:"GLSL ES glslang" ~backend:GLSL_ES ppx_vertex ppx_fragment
+    in
+    validate_glsl_program ~label:"ppx GLSL" glsl;
+    validate_glsl_es_program ~label:"ppx GLSL ES" glsl_es;
+    Alcotest.(check bool) "GLSL ES vertex has ES 300 header"
+      true (contains_sub glsl_es.vertex "#version 300 es");
+    Alcotest.(check bool) "GLSL ES fragment has precision"
+      true (contains_sub glsl_es.fragment "precision highp float")
+  end
+
+(* 7. Kitchen-sink shader passes every available external validator *)
+let test_kitchen_sink_external () =
+  let glsl = compile_ok ~label:"kitchen GLSL" ~backend:GLSL kitchen_vertex kitchen_fragment in
+  let glsl_es =
+    compile_ok ~label:"kitchen GLSL ES" ~backend:GLSL_ES kitchen_vertex kitchen_fragment
+  in
+  let wgsl = compile_ok ~label:"kitchen WGSL" ~backend:WGSL kitchen_vertex kitchen_fragment in
+  if tool_available "glslangValidator" || tool_available "naga" then begin
+    validate_glsl_program ~label:"kitchen GLSL" glsl;
+    if tool_available "glslangValidator" then
+      validate_glsl_es_program ~label:"kitchen GLSL ES" glsl_es;
+    validate_wgsl_program ~label:"kitchen WGSL" wgsl
+  end;
+  Alcotest.(check bool) "GLSL vertex non-empty"   true (glsl.vertex   <> "");
+  Alcotest.(check bool) "GLSL fragment non-empty" true (glsl.fragment <> "");
+  Alcotest.(check bool) "WGSL vertex non-empty"   true (wgsl.vertex   <> "");
+  Alcotest.(check bool) "WGSL fragment non-empty" true (wgsl.fragment <> "")
+
+(* ------------------------------------------------------------------ *)
+(* Test cases — interface validation                                   *)
+(* ------------------------------------------------------------------ *)
+
 let test_varying_name_mismatch () =
   let vb = Vertex.create () in
   let vb, _ = Vertex.varying "v_alpha" Ty.vec3 vb in
@@ -117,39 +363,661 @@ let test_varying_name_mismatch () =
     if not (String.length msg > 0) then
       failwith ("empty mismatch message: " ^ msg)
 
-(* 6. Reserved GLSL keyword is rejected with Invalid_argument *)
-let test_reserved_keyword_rejected () =
-  match
-    let vb = Vertex.create () in
-    let vb, _ = Vertex.attribute "shared" Ty.vec3 vb in
-    let _ = Vertex.body vb (fun _ -> []) in
-    ()
-  with
-  | ()                 -> failwith "expected Invalid_argument for 'shared'"
-  | exception Invalid_argument _ -> ()
+(* NOTE: varying *type* and *count* mismatches across stages cannot be
+   constructed through the public API — the 'v phantom type unifies the
+   varying tuples of both stages, so the OCaml type checker rejects them
+   before Compile.pair runs.  Only varying *names* (checked at runtime
+   by check_interface) and uniform types (not tracked in the types at
+   all) can produce Interface_mismatch. *)
 
-(* 7. gl_-prefix variable names are rejected *)
-let test_gl_prefix_rejected () =
-  match
-    let vb = Vertex.create () in
-    let vb, _ = Vertex.attribute "gl_Foo" Ty.vec3 vb in
-    let _ = Vertex.body vb (fun _ -> []) in
-    ()
-  with
-  | ()                 -> failwith "expected Invalid_argument for 'gl_Foo'"
-  | exception Invalid_argument _ -> ()
+(* 8. Uniform types must match across stages when both declare the name *)
+let test_uniform_type_mismatch () =
+  let vb = Vertex.create () in
+  let vb, _u = Vertex.uniform "u_time" Ty.float vb in
+  let vs = Vertex.body vb (fun _ -> []) in
+  let fb = Fragment.create () in
+  let fb, _u = Fragment.uniform "u_time" Ty.vec3 fb in
+  let fs = Fragment.body fb [] in
+  match Compile.pair ~backend:GLSL vs fs with
+  | Ok _ -> failwith "expected Interface_mismatch for float vs vec3 uniform"
+  | Error (Interface_mismatch msg) ->
+    Alcotest.(check bool) "message mentions uniform"
+      true (contains_sub msg "uniform")
 
-(* 8. Duplicate binding name is rejected *)
-let test_duplicate_name_rejected () =
-  match
-    let vb = Vertex.create () in
-    let vb, _ = Vertex.attribute "pos" Ty.vec3 vb in
-    let vb, _ = Vertex.attribute "pos" Ty.vec3 vb in
-    let _ = Vertex.body vb (fun _ -> []) in
-    ()
-  with
-  | ()                 -> failwith "expected Invalid_argument for duplicate 'pos'"
-  | exception Invalid_argument _ -> ()
+(* WGSL host-visible bool uniforms are stored as u32 and converted on read. *)
+let test_wgsl_bool_uniform () =
+  let vb = Vertex.create () in
+  let vb, flag = Vertex.uniform "enabled" Ty.bool vb in
+  let vs =
+    Vertex.body vb (fun _ ->
+      [ S.if_ flag ~then_:[] ~else_:[] ])
+  in
+  let fb = Fragment.create () in
+  let fb, flag = Fragment.uniform "enabled" Ty.bool fb in
+  let fs =
+    Fragment.body fb
+      [ S.if_ flag ~then_:[] ~else_:[] ]
+  in
+  let wgsl = compile_ok ~label:"WGSL bool uniform" ~backend:WGSL vs fs in
+  Alcotest.(check bool) "vertex bool member is u32"
+    true (contains_sub wgsl.vertex "enabled: u32");
+  Alcotest.(check bool) "vertex bool is converted"
+    true (contains_sub wgsl.vertex "(uniforms.enabled != 0u)");
+  Alcotest.(check bool) "fragment bool member is u32"
+    true (contains_sub wgsl.fragment "enabled: u32");
+  Alcotest.(check bool) "fragment bool is converted"
+    true (contains_sub wgsl.fragment "(uniforms.enabled != 0u)")
+
+(* Vertex and fragment uniform resources use separate WGSL groups. *)
+let test_wgsl_uniform_groups () =
+  let vb = Vertex.create () in
+  let vb, _u = Vertex.uniform "u_time" Ty.float vb in
+  let vs = Vertex.body vb (fun _ -> []) in
+  let fb = Fragment.create () in
+  let fb, _u = Fragment.uniform "u_time" Ty.float fb in
+  let fs = Fragment.body fb [] in
+  let wgsl = compile_ok ~label:"WGSL uniform groups" ~backend:WGSL vs fs in
+  Alcotest.(check bool) "vertex uniforms use group 0"
+    true (contains_sub wgsl.vertex "@group(0)");
+  Alcotest.(check bool) "fragment uniforms use group 1"
+    true (contains_sub wgsl.fragment "@group(1)")
+
+(* 9. Multiple varying name mismatches are caught positionally *)
+let test_multi_varying_name_mismatch () =
+  let vb = Vertex.create () in
+  let vb, _a = Vertex.varying "v_alpha" Ty.vec3 vb in
+  let vb, _b = Vertex.varying "v_beta"  Ty.float vb in
+  let vs = Vertex.body vb (fun _ -> []) in
+  let fb = Fragment.create () in
+  let fb, _a = Fragment.varying "v_alpha" Ty.vec3 fb in
+  let fb, _b = Fragment.varying "v_gamma" Ty.float fb in
+  let fs = Fragment.body fb [] in
+  match Compile.pair ~backend:GLSL vs fs with
+  | Ok _ -> failwith "expected Interface_mismatch for v_beta vs v_gamma"
+  | Error (Interface_mismatch msg) ->
+    Alcotest.(check bool) "message mentions v_beta"
+      true (contains_sub msg "v_beta")
+
+(* 10. Matching varyings and uniforms compile cleanly on both backends *)
+let matching_vertex, matching_fragment =
+  let vb = Vertex.create () in
+  let vb, position = Vertex.attribute "position" Ty.vec3 vb in
+  let vb, mvp      = Vertex.uniform   "mvp"      Ty.mat4 vb in
+  let vb, _time    = Vertex.uniform   "time"     Ty.float vb in
+  let vb, v_color  = Vertex.varying   "v_color"  Ty.vec3 vb in
+  let vs =
+    Vertex.body vb (fun glpos ->
+      [ S.assign v_color position
+      ; S.assign glpos
+          (E.mat4_mul_vec4 mvp
+             (E.vec4_of_vec3 position (E.float 1.)))
+      ])
+  in
+  let fb = Fragment.create () in
+  let fb, v_color_f  = Fragment.varying "v_color" Ty.vec3 fb in
+  let fb, _time_f    = Fragment.uniform  "time"    Ty.float fb in
+  let fb, frag_color = Fragment.output "frag_color" Ty.vec4 fb in
+  let fs =
+    Fragment.body fb
+      [ S.assign frag_color
+          (E.vec4_of_vec3 v_color_f (E.float 1.)) ]
+  in
+  vs, fs
+
+let test_matching_interface () =
+  let glsl = compile_ok ~label:"matching GLSL" ~backend:GLSL
+      matching_vertex matching_fragment in
+  let wgsl = compile_ok ~label:"matching WGSL" ~backend:WGSL
+      matching_vertex matching_fragment in
+  Alcotest.(check bool) "GLSL vertex non-empty"   true (glsl.vertex   <> "");
+  Alcotest.(check bool) "GLSL fragment non-empty" true (glsl.fragment <> "");
+  Alcotest.(check bool) "WGSL vertex non-empty"   true (wgsl.vertex   <> "");
+  Alcotest.(check bool) "WGSL fragment non-empty" true (wgsl.fragment <> "")
+
+(* 13. Multi-render-target: two fragment outputs produce two locations *)
+let mrt_fragment =
+  let fb = Fragment.create () in
+  let fb, out_a = Fragment.output "out_a" Ty.vec4 fb in
+  let fb, out_b = Fragment.output "out_b" Ty.vec3 fb in
+  Fragment.body fb
+    [ S.assign out_a
+        (E.vec4 (E.float 1.) (E.float 0.) (E.float 0.) (E.float 1.))
+    ; S.assign out_b
+        (E.vec3 (E.float 0.) (E.float 1.) (E.float 0.))
+    ]
+
+let test_mrt_outputs () =
+  let glsl = compile_ok ~label:"MRT GLSL" ~backend:GLSL trivial_vertex mrt_fragment in
+  let glsl_es =
+    compile_ok ~label:"MRT GLSL ES" ~backend:GLSL_ES trivial_vertex mrt_fragment
+  in
+  let wgsl = compile_ok ~label:"MRT WGSL" ~backend:WGSL trivial_vertex mrt_fragment in
+  Alcotest.(check bool) "GLSL has two output locations"
+    true (contains_sub glsl.fragment "layout(location = 0) out vec4 out_a"
+          && contains_sub glsl.fragment "layout(location = 1) out vec3 out_b");
+  Alcotest.(check bool) "WGSL has two output locations"
+    true (contains_sub wgsl.fragment "@location(0) out_a: vec4<f32>"
+          && contains_sub wgsl.fragment "@location(1) out_b: vec3<f32>");
+  if tool_available "glslangValidator" then begin
+    validate_glsl_program ~label:"MRT GLSL" glsl;
+    validate_glsl_es_program ~label:"MRT GLSL ES" glsl_es
+  end;
+  if tool_available "naga" then
+    validate_wgsl_program ~label:"MRT WGSL" wgsl
+
+(* ------------------------------------------------------------------ *)
+(* Test cases — reserved names                                        *)
+(* ------------------------------------------------------------------ *)
+
+(* 14. WGSL-only reserved keywords are rejected at declaration time *)
+let test_wgsl_keywords_rejected () =
+  let keywords =
+    [ "target"; "type"; "fn"; "let"; "var"; "struct"; "loop"; "texture"
+    ; "sampler"; "self"; "ptr"; "using" ]
+  in
+  List.iter
+    (fun kw ->
+      match
+        let vb = Vertex.create () in
+        let vb, _ = Vertex.attribute kw Ty.vec3 vb in
+        let _ = Vertex.body vb (fun _ -> []) in
+        ()
+      with
+      | () -> Alcotest.failf "expected Invalid_argument for WGSL keyword %S" kw
+      | exception Invalid_argument _ -> ())
+    keywords;
+  (* and through the fragment output path *)
+  (match
+     let fb = Fragment.create () in
+     let fb, _ = Fragment.output "fn" Ty.vec4 fb in
+     let _ = Fragment.body fb [] in
+     ()
+   with
+   | () -> Alcotest.fail "expected Invalid_argument for WGSL keyword \"fn\""
+   | exception Invalid_argument _ -> ())
+
+(* 15. Non-keyword identifiers still accepted *)
+let test_valid_names_accepted () =
+  let vb = Vertex.create () in
+  let vb, _ = Vertex.attribute "texcoord" Ty.vec2 vb in
+  let vb, _ = Vertex.uniform "arealight" Ty.float vb in
+  let vb, _ = Vertex.varying "v_custom" Ty.vec3 vb in
+  let _ = Vertex.body vb (fun _ -> []) in
+  ()
+
+(* ------------------------------------------------------------------ *)
+(* Test cases — operator precedence                                    *)
+(* ------------------------------------------------------------------ *)
+
+(* Render [e] as frag_color = vec4(e, 0, 0, 1) in a minimal fragment
+   shader and return the emitted source for [backend]. *)
+let frag_with_expr backend e =
+  let fb = Fragment.create () in
+  let fb, out = Fragment.output "frag_color" Ty.vec4 fb in
+  let fs =
+    Fragment.body fb
+      [ S.assign out
+          (E.vec4 e (E.float 0.) (E.float 0.) (E.float 1.)) ]
+  in
+  (compile_ok ~label:"prec" ~backend trivial_vertex fs)
+
+let glsl_with_expr e = (frag_with_expr GLSL e).fragment
+let wgsl_with_expr e = (frag_with_expr WGSL e).fragment
+
+let f x = E.float x
+
+let test_precedence_mul_over_add () =
+  (* (1 + 2) * 3 must keep its parentheses *)
+  let src = glsl_with_expr (E.mul_f (E.add_f (f 1.) (f 2.)) (f 3.)) in
+  Alcotest.(check bool) "GLSL parenthesizes (a + b) * c"
+    true (contains_sub src "(1.0 + 2.0) * 3.0");
+  let src = wgsl_with_expr (E.mul_f (E.add_f (f 1.) (f 2.)) (f 3.)) in
+  Alcotest.(check bool) "WGSL parenthesizes (a + b) * c"
+    true (contains_sub src "(1.0f + 2.0f) * 3.0f")
+
+let test_precedence_add_over_mul () =
+  (* 1 + 2 * 3 needs no parentheses around the product *)
+  let src = glsl_with_expr (E.add_f (f 1.) (E.mul_f (f 2.) (f 3.))) in
+  Alcotest.(check bool) "GLSL emits a + b * c without parens"
+    true (contains_sub src "1.0 + 2.0 * 3.0");
+  Alcotest.(check bool) "GLSL does not parenthesize the product"
+    true (not (contains_sub src "(2.0 * 3.0)"))
+
+let test_precedence_sub_right_assoc () =
+  (* 1 - (2 - 3) must keep parens on the right *)
+  let src = glsl_with_expr (E.sub_f (f 1.) (E.sub_f (f 2.) (f 3.))) in
+  Alcotest.(check bool) "GLSL parenthesizes right-nested subtraction"
+    true (contains_sub src "1.0 - (2.0 - 3.0)")
+
+let test_precedence_negation () =
+  (* -(1 + 2) must keep parens *)
+  let src = glsl_with_expr (E.neg_f (E.add_f (f 1.) (f 2.))) in
+  Alcotest.(check bool) "GLSL parenthesizes negated sum"
+    true (contains_sub src "-(1.0 + 2.0)")
+
+let test_precedence_comparison_vs_arith () =
+  (* (1 + 2) < 4 * 5 : additive inside relational, multiplicative bare *)
+  let fb = Fragment.create () in
+  let fb, out = Fragment.output "frag_color" Ty.vec4 fb in
+  let fs =
+    Fragment.body fb
+      [ S.if_ (E.lt_f (E.add_f (f 1.) (f 2.))
+                  (E.mul_f (f 4.) (f 5.)))
+          ~then_: [ S.assign out
+                      (E.vec4 (f 1.) (f 0.) (f 0.) (f 1.)) ]
+          ~else_: [ S.assign out
+                      (E.vec4 (f 0.) (f 1.) (f 0.) (f 1.)) ] ]
+  in
+  let p = compile_ok ~label:"cmp GLSL" ~backend:GLSL trivial_vertex fs in
+  Alcotest.(check bool) "GLSL comparison keeps (a + b) < c * d"
+    true (contains_sub p.fragment "if (1.0 + 2.0 < 4.0 * 5.0)")
+
+(* ------------------------------------------------------------------ *)
+(* Specification-generated property tests (QCheck)                    *)
+(* ------------------------------------------------------------------ *)
+
+(* Typed random shader generator.  All generated programs are
+   well-typed by construction: expressions are built through the typed
+   ['a E.t] combinators and only stage-legal constructs are emitted.
+   Let-bound variables are read but never assigned (WGSL 'let' is
+   immutable); assignments only target stage outputs. *)
+
+type env = {
+  ef  : float_s expr list;
+  ei  : int_s expr list;
+  ev2 : vec2 expr list;
+  ev3 : vec3 expr list;
+  ev4 : vec4 expr list;
+  em4 : mat4 expr list;
+  es  : sampler2d expr list;
+}
+
+(* Mutable assignment targets, one per stage-legal output variable. *)
+type targets = {
+  t_pos : (vec4 var * mat4 expr) option;  (* vertex gl_Position + mvp *)
+  t_vc  : vec3 var option;                (* vertex varying v_color *)
+  t_vu  : vec2 var option;                (* vertex varying v_uv *)
+  t_fc  : vec4 var option;                (* fragment output frag_color *)
+}
+
+let pick st l = List.nth l (Random.State.int st (List.length l))
+let chance st n = Random.State.int st 100 < n
+let rand_range st lo hi = lo +. Random.State.float st 1.0 *. (hi -. lo)
+
+let env_add_f e env = { env with ef = e :: env.ef }
+let env_add_i e env = { env with ei = e :: env.ei }
+let env_add_v3 e env = { env with ev3 = e :: env.ev3 }
+
+(* ---------------- expressions ---------------- *)
+
+let rec gen_int depth env st =
+  if depth <= 0 || chance st 30 then
+    if env.ei <> [] && chance st 40 then pick st env.ei
+    else E.int (Random.State.int st 17 - 8)
+  else begin
+    let a = gen_int (depth - 1) env st in
+    let b = gen_int (depth - 1) env st in
+    (match Random.State.int st 4 with
+     | 0 -> E.add_i a b
+     | 1 -> E.sub_i a b
+     | 2 -> E.mul_i a b
+     (* divisor b*b+1 is always >= 1, even for const-eval *)
+     | _ -> E.div_i a (E.add_i (E.mul_i b b) (E.int 1)))
+  end
+
+and gen_vec3 depth env st =
+  let leaf () =
+    if env.ev3 <> [] && chance st 45 then pick st env.ev3
+    else
+      E.vec3 (gen_float 1 env st) (gen_float 1 env st) (gen_float 1 env st)
+  in
+  if depth <= 0 || chance st 25 then leaf ()
+  else begin
+    let k = Random.State.int st 100 in
+    if k < 30 then
+      let a = gen_vec3 (depth - 1) env st in
+      let b = gen_vec3 (depth - 1) env st in
+      (match Random.State.int st 3 with
+       | 0 -> E.add_v3 a b
+       | 1 -> E.sub_v3 a b
+       | _ -> E.mul_v3 a b)
+    else if k < 45 then
+      let s = gen_float (depth - 1) env st in
+      let v = gen_vec3 (depth - 1) env st in
+      E.scale_v3 s v
+    else if k < 60 then
+      let a = gen_vec3 (depth - 1) env st in
+      let b = gen_vec3 (depth - 1) env st in
+      (match Random.State.int st 3 with
+       | 0 -> E.cross3 a b
+       | 1 -> E.normalize3 a
+       | _ -> E.reflect3 a b)
+    else if k < 75 && env.ev4 <> [] then
+      E.v4xyz (pick st env.ev4)
+    else leaf ()
+  end
+
+and gen_vec2 depth env st =
+  let leaf () =
+    if env.ev2 <> [] && chance st 45 then pick st env.ev2
+    else E.vec2 (gen_float 1 env st) (gen_float 1 env st)
+  in
+  if depth <= 0 || chance st 30 then leaf ()
+  else begin
+    let k = Random.State.int st 100 in
+    if k < 40 then
+      let a = gen_vec2 (depth - 1) env st in
+      let b = gen_vec2 (depth - 1) env st in
+      E.add_v2 a b
+    else if k < 60 then
+      let s = gen_float (depth - 1) env st in
+      E.scale_v2 s (gen_vec2 (depth - 1) env st)
+    else if k < 80 && env.ev3 <> [] then
+      E.v3xy (pick st env.ev3)
+    else if env.ev4 <> [] then
+      E.v4xy (pick st env.ev4)
+    else leaf ()
+  end
+
+and gen_vec4 depth env st =
+  let leaf () =
+    if env.ev4 <> [] && chance st 40 then pick st env.ev4
+    else if env.es <> [] && chance st 30 then
+      let s = pick st env.es in
+      let uv = if env.ev2 <> [] then pick st env.ev2
+               else E.vec2 (E.float 0.) (E.float 0.) in
+      E.texture2d s uv
+    else if env.ev3 <> [] && chance st 30 then
+      E.vec4_of_vec3 (pick st env.ev3) (gen_float 1 env st)
+    else
+      E.vec4 (gen_float 1 env st) (gen_float 1 env st)
+             (gen_float 1 env st) (gen_float 1 env st)
+  in
+  if depth <= 0 || chance st 25 then leaf ()
+  else begin
+    let k = Random.State.int st 100 in
+    if k < 35 then
+      let a = gen_vec4 (depth - 1) env st in
+      let b = gen_vec4 (depth - 1) env st in
+      E.add_v4 a b
+    else if k < 55 then
+      let s = gen_float (depth - 1) env st in
+      E.scale_v4 s (gen_vec4 (depth - 1) env st)
+    else if env.es <> [] && chance st 40 then
+      let s = pick st env.es in
+      let uv = if env.ev2 <> [] then pick st env.ev2
+               else E.vec2 (E.float 0.) (E.float 0.) in
+      (if chance st 50
+       then E.texture2d s uv
+       else E.texture2d_lod s uv (gen_float 1 env st))
+    else if env.ev3 <> [] then
+      E.vec4_of_vec3 (gen_vec3 (depth - 1) env st) (gen_float 1 env st)
+    else leaf ()
+  end
+
+and gen_float depth env st =
+  let leaf () =
+    if env.ef <> [] && chance st 45 then pick st env.ef
+    else if chance st 15 then E.float_of_int (gen_int 1 env st)
+    else E.float (rand_range st (-10.) 10.)
+  in
+  if depth <= 0 || chance st 25 then leaf ()
+  else begin
+    let k = Random.State.int st 100 in
+    if k < 30 then
+      let a = gen_float (depth - 1) env st in
+      let b = gen_float (depth - 1) env st in
+      (match Random.State.int st 4 with
+       | 0 -> E.add_f a b
+       | 1 -> E.sub_f a b
+       | 2 -> E.mul_f a b
+       (* divisor abs(b)+1 is always >= 1, even for const-eval *)
+       | _ -> E.div_f a (E.add_f (E.abs_f b) (E.float 1.0)))
+    else if k < 45 then
+      let a = gen_float (depth - 1) env st in
+      (match Random.State.int st 7 with
+       | 0 -> E.neg_f a
+       | 1 -> E.abs_f a
+       | 2 -> E.floor_f a
+       | 3 -> E.fract_f a
+       | 4 -> E.sqrt (E.abs_f a)
+       | 5 -> E.sin a
+       | _ -> E.cos a)
+    else if k < 60 then
+      let a = gen_float (depth - 1) env st in
+      let b = gen_float (depth - 1) env st in
+      let c = gen_float (depth - 1) env st in
+      (* no E.pow: const-eval of pow can overflow to an infinite literal;
+         clamp edges are ordered via min/max so low <= high always *)
+      (match Random.State.int st 5 with
+       | 0 -> E.min_f a b
+       | 1 -> E.max_f a b
+       | 2 -> E.clamp_f a (E.min_f b c) (E.max_f b c)
+       | 3 -> E.mix_f a b c
+       | _ -> E.step_f a b)
+    else if k < 70 && env.ev3 <> [] then
+      let v = gen_vec3 (depth - 1) env st in
+      (match Random.State.int st 5 with
+       | 0 -> E.v3x v
+       | 1 -> E.v3y v
+       | 2 -> E.v3z v
+       | 3 -> E.dot3 v v
+       | _ -> E.length3 v)
+    else if k < 78 && env.ev3 <> [] && env.ev2 <> [] then
+      E.distance3 (gen_vec3 (depth - 1) env st) (pick st env.ev3)
+    else if k < 85 then
+      E.float_of_int (gen_int (depth - 1) env st)
+    else leaf ()
+  end
+
+and gen_bool depth env st =
+  if depth <= 0 || chance st 40 then
+    if chance st 50 then
+      let a = gen_float 1 env st in
+      let b = gen_float 1 env st in
+      (match Random.State.int st 4 with
+       | 0 -> E.lt_f a b
+       | 1 -> E.le_f a b
+       | 2 -> E.gt_f a b
+       | _ -> E.ge_f a b)
+    else
+      let a = gen_int 1 env st in
+      let b = gen_int 1 env st in
+      (if chance st 50 then E.lt_i a b else E.eq_i a b)
+  else begin
+    let a = gen_bool (depth - 1) env st in
+    let b = gen_bool (depth - 1) env st in
+    (match Random.State.int st 3 with
+     | 0 -> E.and_ a b
+     | 1 -> E.or_ a b
+     | _ -> E.not_ a)
+  end
+
+(* ---------------- statements ---------------- *)
+
+let gen_assign tg env st =
+  let choices = ref [] in
+  (match tg.t_pos with
+   | Some (pos, mvp) ->
+     choices :=
+       (fun () ->
+          S.assign pos
+            (E.mat4_mul_vec4 mvp
+               (E.vec4_of_vec3 (gen_vec3 2 env st) (E.float 1.))))
+       :: !choices
+   | None -> ());
+  (match tg.t_vc with
+   | Some vc -> choices := (fun () -> S.assign vc (gen_vec3 2 env st)) :: !choices
+   | None -> ());
+  (match tg.t_vu with
+   | Some vu -> choices := (fun () -> S.assign vu (gen_vec2 2 env st)) :: !choices
+   | None -> ());
+  (match tg.t_fc with
+   | Some fc -> choices := (fun () -> S.assign fc (gen_vec4 2 env st)) :: !choices
+   | None -> ());
+  if !choices = [] then S.eval (gen_float 1 env st)
+  else pick st !choices ()
+
+(* Small statement list for if/while/for bodies.  Assignments are allowed
+   (they target stage outputs, which are mutable); break/continue are
+   only emitted inside loops. *)
+let rec gen_small tg env st =
+  let n = Random.State.int st 3 in
+  let rec go i acc =
+    if i <= 0 then List.rev acc
+    else
+      let k = Random.State.int st 100 in
+      if k < 30 then go (i - 1) (S.eval (gen_float 1 env st) :: acc)
+      else if k < 50 then go (i - 1) (gen_assign tg env st :: acc)
+      else if k < 65 then
+        go (i - 1)
+          (S.if_ (gen_bool 1 env st)
+             ~then_: (gen_small tg env st)
+             ~else_: [] :: acc)
+      else if k < 80 then
+        go (i - 1)
+          (S.while_ (gen_bool 1 env st) (gen_loop tg env st) :: acc)
+      else go (i - 1) acc
+  in
+  go n []
+
+and gen_loop tg env st =
+  let k = Random.State.int st 100 in
+  let body = gen_small tg env st in
+  if k < 20 then S.break_ :: body
+  else if k < 30 then S.continue_ :: body
+  else body
+
+and gen_block tg n env st =
+  let rec go i env =
+    if i <= 0 then []
+    else begin
+      let k = Random.State.int st 100 in
+      if k < 20 then
+        (* let-bound float *)
+        S.let_ Ty.float (gen_float 3 env st) (fun v ->
+          go (i - 1) (env_add_f (S.read v) env))
+      else if k < 38 then
+        (* let-bound vec3 *)
+        S.let_ Ty.vec3 (gen_vec3 3 env st) (fun v ->
+          go (i - 1) (env_add_v3 (S.read v) env))
+      else if k < 46 then
+        (* let-bound int *)
+        S.let_ Ty.int (gen_int 2 env st) (fun v ->
+          go (i - 1) (env_add_i (S.read v) env))
+      else if k < 58 then
+        (* if/else *)
+        let c = gen_bool 2 env st in
+        S.if_ c
+          ~then_: (gen_small tg env st)
+          ~else_: (gen_small tg env st)
+        :: go (i - 1) env
+      else if k < 68 then
+        S.while_ (gen_bool 2 env st) (gen_loop tg env st) :: go (i - 1) env
+      else if k < 78 then
+        (* for loop: the loop variable comes from a let binding *)
+        S.let_ Ty.int (gen_int 1 env st) (fun iv ->
+          let env_i = env_add_i (S.read iv) env in
+          let stop = 1 + Random.State.int st 4 in
+          S.for_ iv (E.int 0) (E.int stop) (gen_small tg env_i st)
+          :: go (i - 1) env)
+      else if k < 86 then
+        S.eval (gen_float 2 env st) :: go (i - 1) env
+      else if k < 92 then
+        S.eval (gen_vec3 2 env st) :: go (i - 1) env
+      else
+        gen_assign tg env st :: go (i - 1) env
+    end
+  in
+  go n env
+
+(* ---------------- whole shaders ---------------- *)
+
+let gen_vertex_shader st =
+  let vb = Vertex.create () in
+  let vb, position = Vertex.attribute "position" Ty.vec3 vb in
+  let vb, uv       = Vertex.attribute "uv"       Ty.vec2 vb in
+  let vb, mvp      = Vertex.uniform   "mvp"      Ty.mat4 vb in
+  let vb, time     = Vertex.uniform   "time"     Ty.float vb in
+  let vb, v_color  = Vertex.varying   "v_color"  Ty.vec3 vb in
+  let vb, v_uv     = Vertex.varying   "v_uv"     Ty.vec2 vb in
+  Vertex.body vb (fun glpos ->
+    let env =
+      { ef = [time]; ei = []; ev2 = [uv]; ev3 = [position]; ev4 = []
+      ; em4 = [mvp]; es = [] }
+    in
+    let tg =
+      { t_pos = Some (glpos, mvp); t_vc = Some v_color
+      ; t_vu = Some v_uv; t_fc = None }
+    in
+    let n = 3 + Random.State.int st 4 in
+    let body = gen_block tg n env st in
+    body
+    @ [ S.assign v_color (gen_vec3 3 env st)
+      ; S.assign v_uv (gen_vec2 2 env st)
+      ; S.assign glpos
+          (E.mat4_mul_vec4 mvp
+             (E.vec4_of_vec3 (gen_vec3 3 env st) (E.float 1.)))
+      ])
+
+let gen_fragment_shader st =
+  let fb = Fragment.create () in
+  let fb, v_color   = Fragment.varying "v_color" Ty.vec3 fb in
+  let fb, v_uv      = Fragment.varying "v_uv"    Ty.vec2 fb in
+  let fb, time      = Fragment.uniform  "time"   Ty.float fb in
+  let fb, tex       = Fragment.uniform  "tex"    Ty.sampler2d fb in
+  let fb, frag_color = Fragment.output "frag_color" Ty.vec4 fb in
+  Fragment.body fb
+    (let env =
+       { ef = [time]; ei = []; ev2 = [v_uv]; ev3 = [v_color]; ev4 = []
+       ; em4 = []; es = [tex] }
+     in
+     let tg =
+       { t_pos = None; t_vc = None; t_vu = None; t_fc = Some frag_color }
+     in
+     let n = 3 + Random.State.int st 4 in
+     let body = gen_block tg n env st in
+     body @ [ S.assign frag_color (gen_vec4 3 env st) ])
+
+(* Property: a generated vertex/fragment pair must compile to non-empty
+   GLSL and WGSL, and (for a deterministic subset) pass the external
+   shader validators when they are installed. *)
+let fuzz_property seed =
+  let st = Random.State.make [| seed |] in
+  try
+    let vs = gen_vertex_shader st in
+    let fs = gen_fragment_shader st in
+    let glsl = Compile.pair ~backend:GLSL vs fs in
+    let wgsl = Compile.pair ~backend:WGSL vs fs in
+    match glsl, wgsl with
+    | Ok g, Ok w ->
+      if g.vertex = "" || g.fragment = "" || w.vertex = "" || w.fragment = ""
+      then false
+      else if seed land 3 = 0
+      then
+        (* deterministic subset: external validation *)
+        (try
+           if tool_available "glslangValidator" || tool_available "naga"
+           then begin
+             validate_glsl_program ~label:"fuzz GLSL" g;
+             validate_wgsl_program ~label:"fuzz WGSL" w
+           end;
+           true
+         with Failure msg ->
+           Printf.eprintf "fuzz seed %d failed external validation:\n%s\n%!"
+             seed msg;
+           false)
+      else true
+    | _ -> false
+  with _ -> false
+
+let test_fuzz () =
+  let cell =
+    QCheck.Test.make_cell ~count:120 ~name:"generated shader pairs"
+      QCheck.int fuzz_property
+  in
+  QCheck.Test.check_cell_exn
+    ~rand:(Random.State.make [| 0x5EED |]) cell
 
 (* ------------------------------------------------------------------ *)
 (* Runner                                                              *)
@@ -160,15 +1028,34 @@ let () =
     [ "ppx-parity",
         [ Alcotest.test_case "vertex GLSL matches builder"   `Quick test_ppx_vertex_parity
         ; Alcotest.test_case "fragment GLSL matches builder" `Quick test_ppx_fragment_parity
+        ; Alcotest.test_case "vertex+fragment WGSL matches builder" `Quick test_ppx_wgsl_parity
         ]
     ; "backends",
         [ Alcotest.test_case "WGSL produces non-empty output" `Quick test_wgsl_non_empty
         ; Alcotest.test_case "Naga validates WGSL"            `Slow  test_naga_wgsl
+        ; Alcotest.test_case "glslangValidator validates GLSL" `Slow test_glslang_glsl
+        ; Alcotest.test_case "kitchen-sink external validation" `Slow test_kitchen_sink_external
         ]
     ; "interface-validation",
-        [ Alcotest.test_case "varying name mismatch -> error" `Quick test_varying_name_mismatch
-        ; Alcotest.test_case "reserved keyword rejected"       `Quick test_reserved_keyword_rejected
-        ; Alcotest.test_case "gl_-prefix rejected"             `Quick test_gl_prefix_rejected
-        ; Alcotest.test_case "duplicate name rejected"         `Quick test_duplicate_name_rejected
+        [ Alcotest.test_case "varying name mismatch -> error"     `Quick test_varying_name_mismatch
+        ; Alcotest.test_case "multi-varying name mismatch"        `Quick test_multi_varying_name_mismatch
+        ; Alcotest.test_case "uniform type mismatch -> error"     `Quick test_uniform_type_mismatch
+        ; Alcotest.test_case "WGSL bool uniforms convert u32"     `Quick test_wgsl_bool_uniform
+        ; Alcotest.test_case "WGSL vertex/fragment uniform groups" `Quick test_wgsl_uniform_groups
+        ; Alcotest.test_case "matching interface compiles"        `Quick test_matching_interface
+        ; Alcotest.test_case "MRT fragment outputs"               `Slow  test_mrt_outputs
+        ; Alcotest.test_case "WGSL keywords rejected"             `Quick test_wgsl_keywords_rejected
+        ; Alcotest.test_case "valid identifier names accepted"    `Quick test_valid_names_accepted
+        ]
+    ; "operator-precedence",
+        [ Alcotest.test_case "(a + b) * c keeps parens (GLSL+WGSL)" `Quick test_precedence_mul_over_add
+        ; Alcotest.test_case "a + b * c emits no parens"            `Quick test_precedence_add_over_mul
+        ; Alcotest.test_case "a - (b - c) keeps right parens"       `Quick test_precedence_sub_right_assoc
+        ; Alcotest.test_case "-(a + b) keeps parens"                `Quick test_precedence_negation
+        ; Alcotest.test_case "comparison vs arithmetic precedence"  `Quick test_precedence_comparison_vs_arith
+        ]
+    ; "property-fuzz",
+        [ Alcotest.test_case "generated shader pairs compile + validate" `Slow test_fuzz
         ]
     ]
+

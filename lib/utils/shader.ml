@@ -22,7 +22,7 @@ type ('stage, 'inputs, 'varyings, 'outputs) t =
   ; unifs : (any_typ * string) list
   ; varys : (any_typ * string) list
   ; outs : (any_typ * string) list
-  ; body : unit Stmt.stmt list
+  ; body : 'stage Stmt.stmt list
   }
 
 type ('stage, 'inputs, 'varyings, 'outputs) shader =
@@ -54,12 +54,26 @@ let glsl_keywords =
   ; "samplerCube" ]
 ;;
 
+(* WGSL reserved words (https://www.w3.org/TR/WGSL/#keywords) that are not
+   already covered by the GLSL list above. *)
+let wgsl_keywords =
+  [ "alias"; "and"; "array"; "asm"; "atomic"; "bitcast"; "const_assert"
+  ; "continuing"; "diagnostic"; "enable"; "enum"; "export"; "extends"
+  ; "extern"; "fn"; "function"; "impl"; "import"; "let"; "let_assert"
+  ; "loop"; "module"; "null"; "override"; "package"; "premerge"; "ptr"
+  ; "read"; "read_write"; "readable"; "requires"; "resource"; "restrict"
+  ; "self"; "static"; "storage"; "struct"; "target"; "type"; "using"
+  ; "var"; "vertex"; "fragment"; "while"; "workgroup"; "write"; "writeable"
+  ; "sampler"; "texture"; "uniform"; "regardless"; "phoney"; "abstract"
+  ; "active"; "address"; "builtin"; "compute"; "ray_query" ]
+;;
+
 let check_name kind name (b : (_, _, _, _) builder) =
   if not (is_ident name)
   then invalid_arg (Printf.sprintf "Shader: %S is not a valid identifier" name);
   if String.starts_with ~prefix:"gl_" name
   then invalid_arg (Printf.sprintf "Shader: %S is reserved" name);
-  if List.mem name glsl_keywords
+  if List.mem name glsl_keywords || List.mem name wgsl_keywords
   then invalid_arg (Printf.sprintf "Shader: %S is reserved" name);
   if String.length name >= 2 && String.sub name 0 2 = "_l"
      && let rec digits i = i = String.length name || (name.[i] >= '0' && name.[i] <= '9' && digits (i + 1)) in

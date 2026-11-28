@@ -75,6 +75,7 @@ type _ t =
   | V3x : vec3 t -> float_s t
   | V3y : vec3 t -> float_s t
   | V3z : vec3 t -> float_s t
+  | V3xy : vec3 t -> vec2 t
   | V4x : vec4 t -> float_s t
   | V4y : vec4 t -> float_s t
   | V4z : vec4 t -> float_s t

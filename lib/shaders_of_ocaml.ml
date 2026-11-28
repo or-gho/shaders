@@ -29,11 +29,12 @@ type sampler2d_shadow = Types.sampler2d_shadow
 type 'a ty = 'a Types.t
 type 'a expr = 'a Expr.t
 type 'a var = 'a Stmt.ref_
-type stmt = unit Stmt.stmt
-type block = stmt list
+type 'stage stmt = 'stage Stmt.stmt
+type 'stage block = 'stage stmt list
 
 type backend = Transpile.backend =
   | GLSL
+  | GLSL_ES
   | WGSL
 
 type program =
@@ -113,6 +114,7 @@ module E = struct
   let scale_v2 s v = Expr.V2scale (s, v)
   let add_v3 a b = Expr.V3add (a, b)
   let sub_v3 a b = Expr.V3sub (a, b)
+  let mul_v3 a b = Expr.V3mul (a, b)
   let scale_v3 s v = Expr.V3scale (s, v)
   let add_v4 a b = Expr.V4add (a, b)
   let scale_v4 s v = Expr.V4scale (s, v)
@@ -121,6 +123,7 @@ module E = struct
   let v3x v = Expr.V3x v
   let v3y v = Expr.V3y v
   let v3z v = Expr.V3z v
+  let v3xy v = Expr.V3xy v
   let v4x v = Expr.V4x v
   let v4y v = Expr.V4y v
   let v4z v = Expr.V4z v
@@ -156,11 +159,10 @@ end
 
 (* ---- Statements ---- *)
 module S = struct
-  let counter = ref 0
+  let counter = Atomic.make 0
 
   let fresh () =
-    incr counter;
-    Printf.sprintf "_l%d" !counter
+    Printf.sprintf "_l%d" (Atomic.fetch_and_add counter 1 + 1)
   ;;
 
   let let_ ty init k =
@@ -182,16 +184,30 @@ end
 (* ---- Stages ---- *)
 module Vertex = struct
   let create = Shader.create_vertex
-  let attribute = Shader.with_attribute
-  let uniform = Shader.with_uniform
-  let varying = Shader.with_varying
-  let body = Shader.vertex_body
+  let as_expr (ty, name) = Expr.Var (ty, name)
+  let attribute name ty builder =
+    let builder, var = Shader.with_attribute name ty builder in
+    builder, as_expr var
+  ;;
+  let uniform name ty builder =
+    let builder, var = Shader.with_uniform name ty builder in
+    builder, as_expr var
+  ;;
+  let varying name ty builder = Shader.with_varying name ty builder
+  let body builder main = Shader.vertex_body builder (fun pos -> main pos)
 end
 
 module Fragment = struct
   let create = Shader.create_fragment
-  let uniform = Shader.with_uniform
-  let varying = Shader.with_varying
+  let as_expr (ty, name) = Expr.Var (ty, name)
+  let uniform name ty builder =
+    let builder, var = Shader.with_uniform name ty builder in
+    builder, as_expr var
+  ;;
+  let varying name ty builder =
+    let builder, var = Shader.with_varying name ty builder in
+    builder, as_expr var
+  ;;
   let output = Shader.with_output
   let body = Shader.fragment_body
 end
