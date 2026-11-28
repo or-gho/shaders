@@ -5,22 +5,21 @@ open Expr
 (* A mutable variable reference: the type is fixed at declaration time. *)
 type 'a ref_ = 'a Types.t * string
 
-(* Statements are type-indexed by whether they "produce" a value.
-   `unit stmt` = sequential/imperative; `'a stmt` = terminal (return). *)
-type _ stmt =
+(* Statements carry a stage phantom parameter. *)
+type 'stage stmt =
   (* imperative *)
-  | Assign   : 'a ref_ * 'a Expr.t -> unit stmt
-  | Let      : 'a Types.t * string * 'a Expr.t -> unit stmt
-  | Decl_var : 'a Types.t * string * 'a Expr.t -> unit stmt
-  | Expr_stmt: _ Expr.t -> unit stmt
-  | If       : bool_s Expr.t * unit stmt list * unit stmt list -> unit stmt
-  | For      : 'a ref_ * 'a Expr.t * 'a Expr.t * unit stmt list -> unit stmt
-  | While    : bool_s Expr.t * unit stmt list -> unit stmt
-  | DoWhile  : unit stmt list * bool_s Expr.t -> unit stmt
-  | Switch   : int_s Expr.t * (int * unit stmt list) list * unit stmt list option -> unit stmt
-  | Break    : unit stmt
-  | Continue : unit stmt
-  | Discard  : unit stmt
-  | Block    : unit stmt list -> unit stmt
+  | Assign   : 'a ref_ * 'a Expr.t -> 'stage stmt
+  | Let      : 'a Types.t * string * 'a Expr.t -> 'stage stmt
+  | Decl_var : 'a Types.t * string * 'a Expr.t -> 'stage stmt
+  | Expr_stmt: _ Expr.t -> 'stage stmt
+  | If       : bool_s Expr.t * 'stage stmt list * 'stage stmt list -> 'stage stmt
+  | For      : 'a ref_ * 'a Expr.t * 'a Expr.t * 'stage stmt list -> 'stage stmt
+  | While    : bool_s Expr.t * 'stage stmt list -> 'stage stmt
+  | DoWhile  : 'stage stmt list * bool_s Expr.t -> 'stage stmt
+  | Switch   : int_s Expr.t * (int * 'stage stmt list) list * 'stage stmt list option -> 'stage stmt
+  | Break    : 'stage stmt
+  | Continue : 'stage stmt
+  | Discard  : 'stage stmt
+  | Block    : 'stage stmt list -> 'stage stmt
   (* terminal *)
-  | Return   : 'a Expr.t -> 'a stmt
+  | Return   : 'a Expr.t -> 'stage stmt

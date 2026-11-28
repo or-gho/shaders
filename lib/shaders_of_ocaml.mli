@@ -34,13 +34,13 @@
   (** A declared local variable of shader type ['a]. Reads and writes go
       through {!S.read} and {!S.assign}; the user never types its name. *)
 
-  type stmt
-  (** A single statement. *)
+  type 'stage stmt
+  (** A statement, indexed by the stage in which it is valid. *)
 
-  type block = stmt list
+  type 'stage block = 'stage stmt list
   (** A sequence of statements. *)
 
-  type backend = GLSL | WGSL
+  type backend = GLSL | GLSL_ES | WGSL
 
   type program = {
     vertex : string;    (** GLSL or WGSL source for the vertex stage. *)
@@ -140,6 +140,7 @@
     val scale_v2 : float_s expr -> vec2 expr -> vec2 expr
     val add_v3 : vec3 expr -> vec3 expr -> vec3 expr
     val sub_v3 : vec3 expr -> vec3 expr -> vec3 expr
+    val mul_v3 : vec3 expr -> vec3 expr -> vec3 expr
     val scale_v3 : float_s expr -> vec3 expr -> vec3 expr
     val add_v4 : vec4 expr -> vec4 expr -> vec4 expr
     val scale_v4 : float_s expr -> vec4 expr -> vec4 expr
@@ -151,6 +152,7 @@
     val v3x : vec3 expr -> float_s expr
     val v3y : vec3 expr -> float_s expr
     val v3z : vec3 expr -> float_s expr
+    val v3xy : vec3 expr -> vec2 expr
     val v4x : vec4 expr -> float_s expr
     val v4y : vec4 expr -> float_s expr
     val v4z : vec4 expr -> float_s expr
@@ -201,29 +203,28 @@
       Blocks are ordinary lists, so statements compose freely. *)
 
   module S : sig
-    (** [let_ ty init k] declares a fresh variable initialised to [init] and
-        passes its handle to [k]. The returned block is the declaration
-        followed by the statements [k] produces. *)
-    val let_ : 'a ty -> 'a expr -> ('a var -> block) -> block
+    (** [let_ ty init k] declares a fresh variable initialised to [init],
+        passes its handle to [k], and returns the declaration followed by
+        the statements [k] produces. *)
+    val let_ : 'a ty -> 'a expr -> ('a var -> 'stage block) -> 'stage block
 
     val read : 'a var -> 'a expr
-    val assign : 'a var -> 'a expr -> stmt
+    val assign : 'a var -> 'a expr -> 'stage stmt
 
-    val if_ : bool_s expr -> then_:block -> else_:block -> stmt
-    val while_ : bool_s expr -> block -> stmt
+    val if_ : bool_s expr -> then_:'stage block -> else_:'stage block -> 'stage stmt
+    val while_ : bool_s expr -> 'stage block -> 'stage stmt
 
     (** [for_ i start stop body] runs [body] while [i < stop], incrementing [i]
         by one. [stop] is exclusive. *)
-    val for_ : int_s var -> int_s expr -> int_s expr -> block -> stmt
+    val for_ : int_s var -> int_s expr -> int_s expr -> 'stage block -> 'stage stmt
 
-    val break_ : stmt
-    val continue_ : stmt
+    val break_ : 'stage stmt
+    val continue_ : 'stage stmt
 
-    (** Valid only in fragment bodies. Not yet checked by the type system. *)
-    val discard : stmt
+    val discard : fragment_stage stmt
 
     (** Evaluate an expression for its side effects. *)
-    val eval : 'a expr -> stmt
+    val eval : 'a expr -> 'stage stmt
   end
 
   (** {1 Stages}
@@ -232,8 +233,11 @@
       accumulate in ['inputs]; varyings in ['varyings]; fragment outputs in
       ['outputs].
 
-      [body] is terminal. It receives the declared inputs as expression
-      handles, emits statements, and returns the values to assign. *)
+      [body] is terminal. Vertex bodies receive the [gl_Position] output
+      variable; fragment bodies receive the statements to emit. Vertex
+      attributes and uniforms, and fragment uniforms and varyings, are
+      expressions. Vertex varyings and fragment outputs are writable
+      variables. *)
 
   module Vertex : sig
     val create : unit -> (vertex_stage, unit, unit, unit) builder
@@ -241,12 +245,12 @@
     val attribute :
       string -> 'a ty ->
       (vertex_stage, 'i, 'v, unit) builder ->
-      (vertex_stage, 'a * 'i, 'v, unit) builder * 'a var
+      (vertex_stage, 'a * 'i, 'v, unit) builder * 'a expr
 
     val uniform :
       string -> 'a ty ->
       (vertex_stage, 'i, 'v, unit) builder ->
-      (vertex_stage, 'i, 'v, unit) builder * 'a var
+      (vertex_stage, 'i, 'v, unit) builder * 'a expr
 
     val varying :
       string -> 'a ty ->
@@ -257,7 +261,7 @@
         [gl_Position] output variable and returns the body statements. *)
     val body :
       (vertex_stage, 'i, 'v, unit) builder ->
-      (vec4 var -> block) ->
+      (vec4 var -> vertex_stage block) ->
       (vertex_stage, 'i, 'v, unit) shader
   end
 
@@ -267,12 +271,12 @@
     val uniform :
       string -> 'a ty ->
       (fragment_stage, unit, 'v, 'o) builder ->
-      (fragment_stage, unit, 'v, 'o) builder * 'a var
+      (fragment_stage, unit, 'v, 'o) builder * 'a expr
 
     val varying :
       string -> 'a ty ->
       (fragment_stage, unit, 'v, 'o) builder ->
-      (fragment_stage, unit, 'a * 'v, 'o) builder * 'a var
+      (fragment_stage, unit, 'a * 'v, 'o) builder * 'a expr
 
     val output :
       string -> 'a ty ->
@@ -281,7 +285,7 @@
 
     val body :
       (fragment_stage, unit, 'v, 'o) builder ->
-      block ->
+      fragment_stage block ->
       (fragment_stage, unit, 'v, 'o) shader
   end
 

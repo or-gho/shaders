@@ -1,47 +1,39 @@
 # Shaders of OCaml
 
-A typed eDSL for writing OpenGL and WebGPU shaders in OCaml.
+A statically typed eDSL and PPX for writing **OpenGL 3.3 (`GLSL`)**, **WebGL2 (`GLSL_ES`)**, and **WebGPU (`WGSL`)** shaders in OCaml.
 
-Instead of keeping GLSL or WGSL as strings that only fail at runtime, you
-describe a shader with OCaml values. The OCaml compiler checks the types and
-names, and `Compile.pair` turns the description into GLSL or WGSL source.
+Instead of maintaining raw GLSL or WGSL strings that only fail at runtime, you describe shaders as typed OCaml values or embedded `[%shader.*]` blocks. The OCaml compiler and PPX verify types, stage boundaries, and varying interfaces at build time, and `Compile.pair` emits validated source code for all three targets.
 
-You can write shaders in two ways:
+You can author shaders in two ways:
 
-1. **Builder eDSL.** Call functions such as `Vertex.attribute`,
-   `Fragment.output`, and `S.assign`. Everything is an ordinary OCaml value.
-2. **PPX.** Write GLSL-like text inside `[%shader.vertex {| ... |}]` or
-   `[%shader.fragment {| ... |}]`. The PPX parses it at build time, so syntax
-   errors are reported before the program runs.
+1. **Typed Builder eDSL:** Call functions such as `Vertex.attribute`, `Fragment.output`, `E.mat4_mul_vec4`, and `S.assign`. Inputs (`attribute`, `uniform`, fragment `varying`) are read-only `'a expr` handles, while outputs and locals are writable `'a var` handles.
+2. **PPX Syntax (`[%shader.vertex]` / `[%shader.fragment]`):** Write clean shader syntax inside `{| ... |}`. The PPX parses and type-checks it at compile time with exact payload-relative line/column diagnostics.
 
-Both produce the same output. A test in this repository checks that the PPX
-and the builder generate identical GLSL.
+Both forms lower to the exact same internal AST and emit identical `GLSL`, `GLSL_ES`, and `WGSL` code.
+
+---
 
 ## Subdirectories & System Boundaries
 
-- **[`lib`](./lib/README.md)**: Core eDSL library defining type descriptors (`Ty`), expression constructors (`E`), statement builders (`S`), stage builders (`Vertex`, `Fragment`), and compilation backends (`Compile.pair`, `Transpile.Glsl`, `Transpile.Wgsl`).
-- **[`lib/utils`](./lib/utils/README.md)**: Internal typed AST representations, GADTs, statement primitives, and stage builder state management.
-- **[`ppx`](./ppx/README.md)**: PPX rewriter providing the `[%shader.vertex]` and `[%shader.fragment]` extensions for embedding GLSL-like syntax directly in OCaml.
-- **[`bin`](./bin/README.md)**: Interactive OpenGL 3.3 executable application demonstrating end-to-end rendering using SDL2 (`tsdl`) and OpenGL (`tgls`).
+- **[`lib`](./lib/README.md)**: Public façade (`Shaders_of_ocaml`) defining type descriptors (`Ty`), expression constructors (`E`), stage-indexed statements (`S`), stage builders (`Vertex`, `Fragment`), and compilation (`Compile.pair`).
+- **[`lib/utils`](./lib/utils/README.md)**: Internal GADTs, typed AST representations, identifier validation (GLSL & WGSL reserved keywords), and transpilers (`Transpile.Glsl`, `Transpile.Wgsl`).
+- **[`ppx`](./ppx/README.md)**: `ppxlib` rewriter providing `[%shader.vertex]` and `[%shader.fragment]` with payload-relative error spans.
+- **[`bin`](./bin/README.md)**: Interactive OpenGL 3.3 demo executable using SDL2 (`tsdl`) and OpenGL (`tgls`).
+- **[`test`](./test/README.md)**: Weak-property + QCheck fuzz suite (`Alcotest`, `naga`, `glslangValidator`) and Dune cram tests (`ppx_errors.t`).
+
+---
 
 ## Global Invariants
 
-- **Static Type Safety**: Expressions and statements are indexed by phantom type tags (`float_s`, `vec3`, `mat4`, etc.) statically checked by the OCaml compiler.
-- **Stage Interface Consistency**: `Compile.pair` verifies that all varyings emitted by the vertex stage are matched in name and type by the fragment stage, and that uniform types agree across stages.
-- **Identifier Safety**: All variable, attribute, uniform, varying, and output identifiers must satisfy identifier syntax and must not collide with GLSL reserved keywords.
-
-## Global Side Effects
-
-- The core library (`lib`) and PPX (`ppx`) perform purely functional, in-memory transformations with zero runtime side effects.
-- The example application (`bin`) opens an OS window via SDL2, initializes an OpenGL context, allocates GPU resources, and processes window events.
-
-## System Verification
-
-- Run: `dune runtest`
+- **Static Type & Stage Safety:** Expressions (`'a expr`) and statements (`'stage stmt`) are phantom-typed—for example, `S.discard` is statically restricted to `fragment_stage`, and read-only inputs cannot be assigned.
+- **Stage Interface Consistency:** Varying types are unified at OCaml compile time via phantom types, while `Compile.pair` validates matching varying names and cross-stage uniform types (returning `Error (Interface_mismatch _)` on disagreement).
+- **Cross-Backend Identifier & Layout Safety:** Identifiers are validated against both GLSL and WGSL reserved keywords, and WebGPU resources are partitioned into `@group(0)` (vertex) and `@group(1)` (fragment) to prevent binding collisions.
 
 ---
 
 ## Example
+
+### 1. Builder eDSL
 
 ```ocaml
 open Shaders_of_ocaml
@@ -53,29 +45,26 @@ let vertex_shader =
   let vb, mvp      = Vertex.uniform "mvp" Ty.mat4 vb in
   let vb, v_color  = Vertex.varying "v_color" Ty.vec3 vb in
   Vertex.body vb (fun gl_position ->
-    [ S.assign v_color (S.read color)
+    [ S.assign v_color color
     ; S.assign gl_position
-        (E.mat4_mul_vec4 (S.read mvp)
-           (E.vec4_of_vec3 (S.read position) (E.float 1.0)))
+        (E.mat4_mul_vec4 mvp
+           (E.vec4_of_vec3 position (E.float 1.0)))
     ])
 
 let fragment_shader =
   let fb = Fragment.create () in
-  let fb, v_color   = Fragment.varying "v_color" Ty.vec3 fb in
+  let fb, v_color    = Fragment.varying "v_color" Ty.vec3 fb in
   let fb, frag_color = Fragment.output "frag_color" Ty.vec4 fb in
   Fragment.body fb
-    [ S.assign frag_color (E.vec4_of_vec3 (S.read v_color) (E.float 1.0)) ]
+    [ S.assign frag_color (E.vec4_of_vec3 v_color (E.float 1.0)) ]
 
-let glsl =
-  match Compile.pair ~backend:GLSL vertex_shader fragment_shader with
+let compiled =
+  match Compile.pair ~backend:WGSL vertex_shader fragment_shader with
   | Ok program -> program
   | Error err -> failwith (string_of_error err)
-
-let vertex_src = glsl.vertex
-let fragment_src = glsl.fragment
 ```
 
-The same shaders in PPX form:
+### 2. PPX Form
 
 ```ocaml
 let vertex_shader =
@@ -98,106 +87,78 @@ let fragment_shader =
        } |}]
 ```
 
-To target WebGPU, change only the backend: `Compile.pair ~backend:WGSL ...`.
+Switch targets simply by changing `~backend`:
+- `~backend:GLSL` — Desktop OpenGL 3.30 (`#version 330 core`)
+- `~backend:GLSL_ES` — WebGL2 / OpenGL ES 3.00 (`#version 300 es` + precision qualifiers)
+- `~backend:WGSL` — WebGPU (`@vertex` / `@fragment` WGSL with `@group`/`@binding` layouts)
 
-## What is checked, and when
+---
 
-| Error | Where it is caught |
-|---|---|
-| Wrong type in an expression, unknown OCaml name | OCaml compile time |
-| Syntax error inside `{| ... |}` | build time, by the PPX |
-| Varying names that differ between stages | `Compile.pair`, returns `Interface_mismatch` |
-| Invalid GLSL or WGSL produced by the library | not checked by this library; test with a validator such as `naga` |
+## What Is Checked, and When
 
-Varying names are plain strings, so OCaml cannot compare them across the two
-stages. Bind them to shared values if you want the compiler to catch typos:
+| Error | Where It Is Caught |
+| :--- | :--- |
+| Expression type mismatch or unknown OCaml identifier | OCaml compile time |
+| Using `S.discard` inside a vertex shader | OCaml compile time (`fragment_stage stmt`) |
+| Assigning to an `attribute`, `uniform`, or fragment `varying` | OCaml compile time (`'a expr` vs `'a var`) & PPX build time |
+| Varying count or type mismatch between vertex and fragment stages | OCaml compile time (`'v` phantom parameter) |
+| Syntax or type error inside `[%shader.* {| ... |}]` | Build time by PPX (with payload-relative line/column spans) |
+| Varying name mismatch or cross-stage uniform type mismatch | `Compile.pair` (`Error (Interface_mismatch _)`) |
+| Invalid identifier or GLSL/WGSL reserved keyword | Stage declaration (`Invalid_argument`) |
 
-```ocaml
-let v_color_name = "v_color"
-```
+---
 
-## Requirements
+## Requirements & Building
 
-- OCaml 4.14 or newer (5.x works)
-- opam
-- Nix, only if you use the flake (see below)
+### Dependencies
+- **OCaml** 5.x (4.14+ compatible)
+- **opam packages:** `dune`, `ppxlib`, `alcotest`, `qcheck`, `tsdl`, `tgls`
+- **External Shader Oracles (for `dune runtest`):**
+  - [`naga`](https://github.com/gfx-rs/wgpu) (`cargo install naga-cli`) — validates generated WGSL
+  - `glslangValidator` (`sudo apt install glslang-tools`) — validates generated GLSL 330 & GLSL ES 300
 
-### Packages
-
-Install the library and the PPX tooling with opam:
-
-```sh
-opam install dune ppxlib tsdl tgls
-```
-
-| Package | Why it is needed |
-|---|---|
-| `dune` | build system |
-| `ppxlib` | needed to build the `[%shader.vertex]` / `[%shader.fragment]` PPX |
-| `tsdl` | SDL2 bindings, used by the example program to open a window |
-| `tgls` | OpenGL bindings (`Tgl3`), used by the example program |
-
-For the example program you also need the system libraries, as in Debian and
-Ubuntu:
+### Commands
 
 ```sh
-sudo apt install build-essential pkg-config libsdl2-dev libgl-dev libgl1-mesa-dri mesa-utils
+dune build                  # Build library, PPX, tests, and example binary
+dune runtest                # Run Alcotest, QCheck fuzzing (naga + glslang), and PPX cram tests
+dune exec shaders_of_ocaml  # Run the interactive OpenGL 3.3 demo
 ```
 
-On macOS: `brew install sdl2 pkg-config`.
+To use the PPX in your own Dune project:
 
-Load the opam environment in your shell:
-
-- bash/zsh: `eval $(opam env)`
-- fish: `eval (opam env)`
-
-## Building
-
-```sh
-dune build
-dune test
-dune exec shaders_of_ocaml
-```
-
-The example executable needs OpenGL linked explicitly. In `bin/dune`:
-
-```
-(executable
- (name main)
- (public_name shaders_of_ocaml)
- (libraries shaders_of_ocaml tsdl tgls.tgl3)
- (link_flags (-cclib -Wl,--no-as-needed -cclib -lGL)))
-```
-
-Without the `link_flags` line the program fails with
-`undefined symbol: glCreateShader`. On macOS, use `-framework OpenGL` instead
-of `-lGL`.
-
-To use the PPX in your own project, add it to the `preprocess` field:
-
-```
+```dune
 (executable
  (name main)
  (libraries shaders_of_ocaml)
  (preprocess (pps shaders_of_ocaml.ppx)))
 ```
 
-## Optional: validating WGSL
+*(Note: On Linux, link OpenGL in your executable stanza with `(link_flags (-cclib -Wl,--no-as-needed -cclib -lGL))`; on macOS use `-framework OpenGL`.)*
 
-The test suite runs `naga` on the generated WGSL when it is installed. Install
-it from https://github.com/gfx-rs/wgpu (the `naga-cli` crate) if you want
-that check. Without it the test still runs and skips validation.
+---
 
+## Roadmap
 
-Then build and run as usual.
+### Completed (`v0.1` Foundation)
+- [x] **Typed eDSL Core (`Ty`, `E`, `S`, `Vertex`, `Fragment`):** Phantom-typed expressions, read-only inputs (`'a expr`) vs. writable variables (`'a var`), and stage-safe `S.discard` (`'stage stmt`).
+- [x] **Triple-Target Transpilation:** Emit desktop `GLSL` (`#version 330 core`), WebGL2 `GLSL_ES` (`#version 300 es`), and WebGPU `WGSL` from one AST.
+- [x] **WebGPU Resource & Type Safety:** Automatic `@group(0)` / `@group(1)` binding separation, `bool` uniform `u32 != 0u` lowering, concrete `f`-suffixed literals, and WGSL/GLSL keyword guards.
+- [x] **PPX Extension (`[%shader.vertex]` & `[%shader.fragment]`):** Compile-time parsing, type checking, builder parity, and payload-relative line/column error spans.
+- [x] **Compiler Verification Suite:** `Alcotest` unit tests, 120-seed `QCheck` property fuzzing verified by both `naga` and `glslangValidator`, and `ppx_errors.t` cram snapshots.
 
-## Layout
+### Phase 1: Complete Language Expressiveness
+- [ ] **User-Defined Helper Functions (`Fn`):** Reusable top-level functions with transitive dependency emission so complex lighting/tone-mapping logic stays modular.
+- [ ] **PPX Control Flow & Swizzles:** Support local `let` bindings, `if`/`else`, `for`/`while` loops, `.xy`/`.xyz` swizzles, and component-wise `vec3 * vec3` inside `[%shader.*]`.
+- [ ] **Built-In Stage Inputs & Derivatives:** Expose `gl_VertexID`, `gl_InstanceID`, `gl_FragCoord`, `gl_FrontFacing`, and screen-space derivatives (`dpdx`, `dpdy`, `fwidth`).
+- [ ] **Custom Structs & Fixed-Size Arrays:** User-defined record structs and `T[N]` arrays for multi-light loops and skeletal skinning.
 
-```
-dune-project
-lib/          the eDSL and the GLSL / WGSL backends
-lib/utils/    internal typed AST, GADTs, and builders
-ppx/          the [%shader.vertex] and [%shader.fragment] PPX
-bin/          example program (OpenGL 3.3 triangle)
-test/         tests (builder vs PPX output, interface check, WGSL validation)
-```
+### Phase 2: Modern GPU Resource & Memory Model
+- [ ] **Host Reflection Metadata on `program`:** Return structured attribute locations, uniform types, and `@group`/`@binding` descriptors alongside compiled source strings for zero-boilerplate WebGPU/WebGL2 binding.
+- [ ] **Uniform Buffers (UBOs) & Storage Buffers (SSBOs):** Shared per-frame camera/scene blocks with automatic `std140`/`std430` memory layout alignment.
+- [ ] **Compute Shaders (`Compute` Stage):** `@compute @workgroup_size(...)`, read/write storage buffers, barriers, and atomics for particle simulations and post-processing.
+
+### Phase 3: Engine Architecture & Ecosystem
+- [ ] **Composable Material Mixins:** Type-safe shader chunks/functors that compose lighting, shadows, and post-processing without fragile `#ifdef` macro spaghetti.
+- [ ] **Optional Ergonomic Syntax (`E.Infix` / `let*`):** Opt-in infix math operators and binding syntax for hand-written builder shaders.
+- [ ] **Source Maps & Cookbook:** `#line` directives mapping GPU compiler errors back to `.ml` lines, plus `odoc` examples for PBR, shadow mapping, and post-processing.

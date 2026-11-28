@@ -15,14 +15,14 @@ type ty =
   | Mat2 | Mat3 | Mat4
 
 type expr =
-  | EVar of string
+  | EVar of Location.t * string
   | EFloat of float
   | EInt of int
   | EBool of bool
-  | ECall of string * expr list
-  | EBinop of string * expr * expr
+  | ECall of Location.t * string * expr list
+  | EBinop of Location.t * string * expr * expr
 
-type stmt = SAssign of string * expr
+type stmt = SAssign of Location.t * string * expr
 
 type decl_kind = DAttribute | DUniform | DVarying | DOutput
 
@@ -70,7 +70,7 @@ let types_path = function
 (* Lexer                                                              *)
 (* ------------------------------------------------------------------ *)
 
-type token =
+type token_kind =
   | TIdent of string
   | TInt of int
   | TFloat of float
@@ -81,6 +81,8 @@ type token =
   | TComma
   | TEOF
 
+type token = { tok : token_kind; loc : Location.t }
+
 let is_letter c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_'
 let is_digit c = c >= '0' && c <= '9'
 let is_alnum c = is_letter c || is_digit c
@@ -88,58 +90,82 @@ let is_alnum c = is_letter c || is_digit c
 let tokenize loc s =
   let n = String.length s in
   let toks = ref [] in
-  let push t = toks := t :: !toks in
+  let push tok start_pos end_pos =
+    toks := { tok = tok; loc = { loc_start = start_pos; loc_end = end_pos; loc_ghost = false } } :: !toks
+  in
   let i = ref 0 in
+  let pos = ref loc.loc_start in
   let peek () = if !i < n then Some s.[!i] else None in
-  let advance () = incr i in
-  while !i < n do
+  let advance () =
     match peek () with
-    | Some (' ' | '\t' | '\n' | '\r') -> advance ()
-    | Some ':' -> advance (); push TColon
-    | Some ';' -> advance (); push TSemi
-    | Some '{' -> advance (); push TLBrace
-    | Some '}' -> advance (); push TRBrace
-    | Some '(' -> advance (); push TLParen
-    | Some ')' -> advance (); push TRParen
-    | Some ',' -> advance (); push TComma
-    | Some '.' -> advance (); push TDot
-    | Some '=' -> advance (); push TEq
-    | Some '+' -> advance (); push TPlus
-    | Some '-' -> advance (); push TMinus
-    | Some '*' -> advance (); push TStar
-    | Some '/' -> advance (); push TSlash
-    | Some c when is_letter c ->
-      let start = !i in
-      while (match peek () with Some c when is_alnum c -> true | _ -> false) do
-        advance ()
-      done;
-      push (TIdent (String.sub s start (!i - start)))
-    | Some c when is_digit c ->
-      let start = !i in
-      while (match peek () with Some c when is_digit c -> true | _ -> false) do
-        advance ()
-      done;
-      let is_float =
-        match peek () with
-        | Some '.' ->
-          let save = !i in
-          advance ();
-          (match peek () with
-           | Some c when is_digit c ->
-             while (match peek () with Some c when is_digit c -> true | _ -> false) do
-               advance ()
-             done;
-             true
-           | _ -> i := save; false)
-        | _ -> false
-      in
-      let text = String.sub s start (!i - start) in
-      push (if is_float then TFloat (float_of_string text)
-            else TInt (int_of_string text))
-    | Some c -> raise_err loc "shader: unexpected character %C" c
+    | Some '\n' ->
+      pos := { !pos with
+               pos_lnum = !pos.pos_lnum + 1;
+               pos_cnum = !pos.pos_cnum + 1;
+               pos_bol = !pos.pos_cnum + 1 };
+      incr i
+    | Some _ ->
+      pos := { !pos with pos_cnum = !pos.pos_cnum + 1 };
+      incr i
     | None -> ()
+  in
+  let skip_ws () =
+    while (match peek () with Some (' ' | '\t' | '\n' | '\r') -> true | _ -> false) do
+      advance ()
+    done
+  in
+  skip_ws ();
+  while !i < n do
+    let start_pos = !pos in
+    let tok =
+      match peek () with
+      | Some ':' -> advance (); TColon
+      | Some ';' -> advance (); TSemi
+      | Some '{' -> advance (); TLBrace
+      | Some '}' -> advance (); TRBrace
+      | Some '(' -> advance (); TLParen
+      | Some ')' -> advance (); TRParen
+      | Some ',' -> advance (); TComma
+      | Some '.' -> advance (); TDot
+      | Some '=' -> advance (); TEq
+      | Some '+' -> advance (); TPlus
+      | Some '-' -> advance (); TMinus
+      | Some '*' -> advance (); TStar
+      | Some '/' -> advance (); TSlash
+      | Some c when is_letter c ->
+        let start = !i in
+        while (match peek () with Some c when is_alnum c -> true | _ -> false) do
+          advance ()
+        done;
+        TIdent (String.sub s start (!i - start))
+      | Some c when is_digit c ->
+        let start = !i in
+        while (match peek () with Some c when is_digit c -> true | _ -> false) do
+          advance ()
+        done;
+        let is_float =
+          match peek () with
+          | Some '.' ->
+            let save = !i in
+            advance ();
+            (match peek () with
+             | Some c when is_digit c ->
+               while (match peek () with Some c when is_digit c -> true | _ -> false) do
+                 advance ()
+               done;
+               true
+             | _ -> i := save; false)
+          | _ -> false
+        in
+        let text = String.sub s start (!i - start) in
+        if is_float then TFloat (float_of_string text) else TInt (int_of_string text)
+      | Some c -> raise_err loc "shader: unexpected character %C" c
+      | None -> assert false
+    in
+    push tok start_pos !pos;
+    skip_ws ()
   done;
-  push TEOF;
+  push TEOF !pos !pos;
   List.rev !toks
 ;;
 
@@ -149,41 +175,41 @@ let tokenize loc s =
 
 type stream = { mutable toks : token list; loc : Location.t }
 
-let peek st = match st.toks with t :: _ -> t | [] -> TEOF
-let next st = match st.toks with t :: r -> st.toks <- r; t | [] -> TEOF
+let peek st = match st.toks with t :: _ -> t | [] -> { tok = TEOF; loc = st.loc }
+let next st = match st.toks with t :: r -> st.toks <- r; t | [] -> { tok = TEOF; loc = st.loc }
 
-let expect st t what =
+let expect st (t : token_kind) what =
   let got = next st in
-  if got <> t then raise_err st.loc "shader: expected %s" what
+  if got.tok <> t then raise_err got.loc "shader: expected %s" what
 ;;
 
 let parse_ty st =
   match next st with
-  | TIdent s -> ty_of_name st.loc s
-  | _ -> raise_err st.loc "shader: expected a type name"
+  | { tok = TIdent s; loc } -> ty_of_name loc s
+  | { loc } -> raise_err loc "shader: expected a type name"
 ;;
 
 let parse_decl_kind st =
   match next st with
-  | TIdent "attribute" -> DAttribute
-  | TIdent "uniform" -> DUniform
-  | TIdent "varying" -> DVarying
-  | TIdent "output" -> DOutput
-  | _ -> raise_err st.loc "shader: expected attribute/uniform/varying/output"
+  | { tok = TIdent "attribute"; _ } -> DAttribute
+  | { tok = TIdent "uniform"; _ } -> DUniform
+  | { tok = TIdent "varying"; _ } -> DVarying
+  | { tok = TIdent "output"; _ } -> DOutput
+  | { loc } -> raise_err loc "shader: expected attribute/uniform/varying/output"
 ;;
 
 let parse_ident st =
   match next st with
-  | TIdent s -> s
-  | _ -> raise_err st.loc "shader: expected an identifier"
+  | { tok = TIdent s; loc } -> (s, loc)
+  | { loc } -> raise_err loc "shader: expected an identifier"
 ;;
 
 let rec parse_expr st =
   let lhs = parse_term st in
   let rec loop acc =
     match peek st with
-    | TPlus -> ignore (next st); loop (EBinop ("+", acc, parse_term st))
-    | TMinus -> ignore (next st); loop (EBinop ("-", acc, parse_term st))
+    | { tok = TPlus; loc } -> ignore (next st); loop (EBinop (loc, "+", acc, parse_term st))
+    | { tok = TMinus; loc } -> ignore (next st); loop (EBinop (loc, "-", acc, parse_term st))
     | _ -> acc
   in
   loop lhs
@@ -192,47 +218,47 @@ and parse_term st =
   let lhs = parse_primary st in
   let rec loop acc =
     match peek st with
-    | TStar -> ignore (next st); loop (EBinop ("*", acc, parse_primary st))
-    | TSlash -> ignore (next st); loop (EBinop ("/", acc, parse_primary st))
+    | { tok = TStar; loc } -> ignore (next st); loop (EBinop (loc, "*", acc, parse_primary st))
+    | { tok = TSlash; loc } -> ignore (next st); loop (EBinop (loc, "/", acc, parse_primary st))
     | _ -> acc
   in
   loop lhs
 
 and parse_primary st =
   match next st with
-  | TInt i -> EInt i
-  | TFloat f -> EFloat f
-  | TIdent "true" -> EBool true
-  | TIdent "false" -> EBool false
-  | TIdent name ->
+  | { tok = TInt i; _ } -> EInt i
+  | { tok = TFloat f; _ } -> EFloat f
+  | { tok = TIdent "true"; _ } -> EBool true
+  | { tok = TIdent "false"; _ } -> EBool false
+  | { tok = TIdent name; loc } ->
     (match peek st with
-     | TLParen ->
+     | { tok = TLParen; _ } ->
        ignore (next st);
        let args = parse_args st in
-       ECall (name, args)
-     | _ -> EVar name)
-  | _ -> raise_err st.loc "shader: expected an expression"
+       ECall (loc, name, args)
+     | _ -> EVar (loc, name))
+  | { loc } -> raise_err loc "shader: expected an expression"
 
 and parse_args st =
   match peek st with
-  | TRParen -> ignore (next st); []
+  | { tok = TRParen; _ } -> ignore (next st); []
   | _ ->
     let a = parse_expr st in
     let rec loop acc =
       match peek st with
-      | TRParen -> ignore (next st); List.rev acc
-      | TComma -> ignore (next st); loop (parse_expr st :: acc)
-      | _ -> raise_err st.loc "shader: expected ',' or ')'"
+      | { tok = TRParen; _ } -> ignore (next st); List.rev acc
+      | { tok = TComma; _ } -> ignore (next st); loop (parse_expr st :: acc)
+      | { loc } -> raise_err loc "shader: expected ',' or ')'"
     in
     loop [ a ]
 ;;
 
 let parse_stmt st =
-  let name = parse_ident st in
+  let (name, loc) = parse_ident st in
   expect st TEq "=";
   let e = parse_expr st in
   expect st TSemi ";";
-  SAssign (name, e)
+  SAssign (loc, name, e)
 ;;
 
 let parse_payload kind loc s =
@@ -240,13 +266,13 @@ let parse_payload kind loc s =
   let decls = ref [] in
   let rec decls_loop () =
     match peek st with
-    | TIdent ("attribute" | "uniform" | "varying" | "output") ->
+    | { tok = TIdent ("attribute" | "uniform" | "varying" | "output"); _ } ->
       let d_kind = parse_decl_kind st in
-      let d_name = parse_ident st in
+      let (d_name, d_loc) = parse_ident st in
       expect st TColon ":";
       let d_ty = parse_ty st in
       expect st TSemi ";";
-      decls := { d_kind; d_name; d_ty; d_loc = loc } :: !decls;
+      decls := { d_kind; d_name; d_ty; d_loc } :: !decls;
       decls_loop ()
     | _ -> ()
   in
@@ -256,7 +282,7 @@ let parse_payload kind loc s =
   let body = ref [] in
   let rec body_loop () =
     match peek st with
-    | TRBrace -> ignore (next st)
+    | { tok = TRBrace; _ } -> ignore (next st)
     | _ -> body := parse_stmt st :: !body; body_loop ()
   in
   body_loop ();
@@ -396,31 +422,42 @@ let result_ty_of_fn = function
   | _ -> raise (Invalid_argument "unknown façade function")
 ;;
 
-let rec type_expr ?(handles = Hashtbl.create 0) ?(position_handle = "gl_position") tbl (e : expr) : typed =
+let rec type_expr ?(handles = Hashtbl.create 0) ?(position_handle = "gl_position") ~kind tbl (e : expr) : typed =
   match e with
   | EFloat f -> Float, e_apply (e_fun "E.float") [ e_float f ]
   | EInt i -> Int, e_apply (e_fun "E.int") [ e_int i ]
   | EBool b -> Bool, e_apply (e_fun "E.bool") [ e_bool b ]
-  | EVar name ->
+  | EVar (loc, name) ->
     (match Hashtbl.find_opt tbl name with
-     | Some { b_ty; _ } ->
-       let handle = if name = "gl_Position" then position_handle
-         else Option.value (Hashtbl.find_opt handles name) ~default:name in
-       b_ty, e_var Location.none b_ty handle
-     | None -> raise (Invalid_argument ("shader: unbound identifier " ^ name)))
-  | ECall (name, args) ->
-    let typed_args = List.map (type_expr ~handles ~position_handle tbl) args in
+     | Some { b_ty; b_kind } ->
+       let handle =
+         if name = "gl_Position" then position_handle
+         else Option.value (Hashtbl.find_opt handles name) ~default:name
+       in
+       let is_writable_var =
+         name = "gl_Position"
+         || match b_kind, kind with
+            | DVarying, `Vertex | DOutput, _ -> true
+            | DAttribute, _ | DUniform, _ | DVarying, `Fragment -> false
+       in
+       let expr =
+         if is_writable_var then e_var loc b_ty handle
+         else Ast_builder.Default.evar ~loc handle
+       in
+       b_ty, expr
+     | None -> raise_err loc "shader: unbound identifier %S" name)
+  | ECall (loc, name, args) ->
+    let typed_args = List.map (type_expr ~handles ~position_handle ~kind tbl) args in
     let arg_tys = List.map fst typed_args in
     let arg_exprs = List.map snd typed_args in
-    (match fn_for_call Location.none name arg_tys with
+    (match fn_for_call loc name arg_tys with
      | Some fn -> result_ty_of_fn fn, e_apply (e_fun fn) arg_exprs
      | None ->
-       raise (Invalid_argument
-                (Printf.sprintf "shader: unsupported call %s/%d" name
-                   (List.length arg_tys))))
-  | EBinop (op, a, b) ->
-    let ta, ea = type_expr ~handles ~position_handle tbl a in
-    let tb, eb = type_expr ~handles ~position_handle tbl b in
+       raise_err loc "shader: unsupported call %s/%d" name
+         (List.length arg_tys))
+  | EBinop (loc, op, a, b) ->
+    let ta, ea = type_expr ~handles ~position_handle ~kind tbl a in
+    let tb, eb = type_expr ~handles ~position_handle ~kind tbl b in
     let args = [ ea; eb ] in
     (match op, ta, tb with
      | "*", Mat4, Vec4 -> Vec4, e_apply (e_fun "E.mat4_mul_vec4") args
@@ -437,8 +474,7 @@ let rec type_expr ?(handles = Hashtbl.create 0) ?(position_handle = "gl_position
      | "-", Vec3, Vec3 -> Vec3, e_apply (e_fun "E.sub_v3") args
      | "+", Vec4, Vec4 -> Vec4, e_apply (e_fun "E.add_v4") args
      | _ ->
-       raise (Invalid_argument
-                (Printf.sprintf "shader: unsupported operator %s on these types" op)))
+       raise_err loc "shader: unsupported operator %s on these types" op)
 ;;
 
 (* ------------------------------------------------------------------ *)
@@ -487,22 +523,22 @@ let emit_decls loc kind decls handles initial_acc body_emit =
   build initial_acc decls
 ;;
 
-let emit_assign loc kind tbl handles position_handle (SAssign (lhs_name, rhs)) =
+let emit_assign kind tbl handles position_handle (SAssign (assign_loc, lhs_name, rhs)) =
   match Hashtbl.find_opt tbl lhs_name with
-  | None -> raise_err loc "shader: assignment to undeclared %S" lhs_name
+  | None -> raise_err assign_loc "shader: assignment to undeclared %S" lhs_name
   | Some { b_ty; b_kind } ->
     (match b_kind, kind with
-     | DUniform, _ -> raise_err loc "shader: cannot assign to uniform %S" lhs_name
-     | DAttribute, _ -> raise_err loc "shader: cannot assign to attribute %S" lhs_name
-     | DVarying, `Fragment -> raise_err loc "shader: cannot assign to fragment varying %S" lhs_name
+     | DUniform, _ -> raise_err assign_loc "shader: cannot assign to uniform %S" lhs_name
+     | DAttribute, _ -> raise_err assign_loc "shader: cannot assign to attribute %S" lhs_name
+     | DVarying, `Fragment -> raise_err assign_loc "shader: cannot assign to fragment varying %S" lhs_name
      | DVarying, `Vertex -> ()
      | DOutput, _ -> ());
-    let _, rhs_e = type_expr ~handles ~position_handle tbl rhs in
+    let _, rhs_e = type_expr ~handles ~position_handle ~kind tbl rhs in
     let lhs =
       if lhs_name = "gl_Position" then
-        Ast_builder.Default.evar ~loc position_handle
+        Ast_builder.Default.evar ~loc:assign_loc position_handle
       else
-        Ast_builder.Default.evar ~loc (Hashtbl.find handles lhs_name)
+        Ast_builder.Default.evar ~loc:assign_loc (Hashtbl.find handles lhs_name)
     in
     e_apply (e_fun "S.assign") [ lhs; rhs_e ]
 ;;
@@ -514,7 +550,7 @@ let emit_payload (p : payload) =
   List.iteri (fun i d -> Hashtbl.add handles d.d_name ("__shader_value_" ^ string_of_int i)) p.s_decls;
   let position_handle = "__shader_position" in
   let initial_acc = "__shader_builder_start" in
-  let body_exprs = List.map (emit_assign loc p.s_kind tbl handles position_handle) p.s_body in
+  let body_exprs = List.map (emit_assign p.s_kind tbl handles position_handle) p.s_body in
   let body = Ast_builder.Default.elist ~loc body_exprs in
   let finalize acc =
     match p.s_kind with
@@ -547,22 +583,43 @@ let emit_payload (p : payload) =
 (* Extension entry points                                             *)
 (* ------------------------------------------------------------------ *)
 
-let expand ~kind ~ctxt payload_str =
-  let loc = Expansion_context.Extension.extension_point_loc ctxt in
+let expand ~kind ~ctxt ~loc payload_str =
   let payload = parse_payload kind loc payload_str in
   emit_payload payload
 ;;
 
+let payload_location str_loc s _delim =
+  let start_pos = str_loc.loc_start in
+  let pos = ref start_pos in
+  String.iter
+    (fun c ->
+       match c with
+       | '\n' ->
+         pos := { !pos with
+                  pos_lnum = !pos.pos_lnum + 1;
+                  pos_cnum = !pos.pos_cnum + 1;
+                  pos_bol = !pos.pos_cnum + 1 }
+       | _ -> pos := { !pos with pos_cnum = !pos.pos_cnum + 1 })
+    s;
+  { loc_start = start_pos; loc_end = !pos; loc_ghost = false }
+;;
+
 let extension_vertex =
   Extension.V3.declare "shader.vertex" Extension.Context.expression
-    Ast_pattern.(pstr (pstr_eval (estring __) nil ^:: nil))
-    (fun ~ctxt s -> expand ~kind:`Vertex ~ctxt s)
+    Ast_pattern.(pstr (pstr_eval (pexp_constant (pconst_string __ __ __)) nil ^:: nil))
+    (fun ~ctxt s str_loc delim ->
+       let loc = payload_location str_loc s delim in
+       expand ~kind:`Vertex ~ctxt ~loc s
+    )
 ;;
 
 let extension_fragment =
   Extension.V3.declare "shader.fragment" Extension.Context.expression
-    Ast_pattern.(pstr (pstr_eval (estring __) nil ^:: nil))
-    (fun ~ctxt s -> expand ~kind:`Fragment ~ctxt s)
+    Ast_pattern.(pstr (pstr_eval (pexp_constant (pconst_string __ __ __)) nil ^:: nil))
+    (fun ~ctxt s str_loc delim ->
+       let loc = payload_location str_loc s delim in
+       expand ~kind:`Fragment ~ctxt ~loc s
+    )
 ;;
 
 let () =
