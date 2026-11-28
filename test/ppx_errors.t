@@ -10,9 +10,9 @@ Assigning to an attribute is rejected (attributes are inputs).
   > let _ = [%shader.vertex {| attribute a : vec3; void { a = vec3(0.0,0.0,0.0); } |}];;
   > EOF
   $ ocamlc -c -ppx ./ppx_cli.exe c1.ml
-  File "c1.ml", line 1, characters 56-57:
+  File "c1.ml", line 1, characters 54-55:
   1 | let _ = [%shader.vertex {| attribute a : vec3; void { a = vec3(0.0,0.0,0.0); } |}];;
-                                                              ^
+                                                            ^
   Error: shader: cannot assign to attribute "a"
   [2]
 
@@ -22,9 +22,9 @@ Assigning to a fragment-stage varying is rejected.
   > let _ = [%shader.fragment {| varying v : vec3; output o : vec4; void { v = vec3(0.0,0.0,0.0); } |}];;
   > EOF
   $ ocamlc -c -ppx ./ppx_cli.exe c2.ml
-  File "c2.ml", line 1, characters 73-74:
+  File "c2.ml", line 1, characters 71-72:
   1 | let _ = [%shader.fragment {| varying v : vec3; output o : vec4; void { v = vec3(0.0,0.0,0.0); } |}];;
-                                                                               ^
+                                                                             ^
   Error: shader: cannot assign to fragment varying "v"
   [2]
 
@@ -34,9 +34,9 @@ Unbound identifiers in expressions are rejected.
   > let _ = [%shader.vertex {| attribute position : vec3; void { gl_Position = vec4(position, bogus); } |}];;
   > EOF
   $ ocamlc -c -ppx ./ppx_cli.exe c3.ml
-  File "c3.ml", line 1, characters 92-97:
+  File "c3.ml", line 1, characters 90-95:
   1 | let _ = [%shader.vertex {| attribute position : vec3; void { gl_Position = vec4(position, bogus); } |}];;
-                                                                                                  ^^^^^
+                                                                                                ^^^^^
   Error: shader: unbound identifier "bogus"
   [2]
 
@@ -46,9 +46,9 @@ Binary operators on mismatched types are rejected.
   > let _ = [%shader.vertex {| attribute position : vec3; uniform t : float; void { gl_Position = vec4(position + t, 1.0); } |}];;
   > EOF
   $ ocamlc -c -ppx ./ppx_cli.exe c4.ml
-  File "c4.ml", line 1, characters 110-111:
+  File "c4.ml", line 1, characters 108-109:
   1 | let _ = [%shader.vertex {| attribute position : vec3; uniform t : float; void { gl_Position = vec4(position + t, 1.0); } |}];;
-                                                                                                                    ^
+                                                                                                                  ^
   Error: shader: unsupported operator + on these types
   [2]
 
@@ -58,9 +58,9 @@ Binary operators on mismatched types are rejected.
   > let _ = [%shader.fragment {| attribute a : vec3; void { } |}];;
   > EOF
   $ ocamlc -c -ppx ./ppx_cli.exe c5.ml
-  File "c5.ml", line 1, characters 41-42:
+  File "c5.ml", line 1, characters 39-40:
   1 | let _ = [%shader.fragment {| attribute a : vec3; void { } |}];;
-                                               ^
+                                             ^
   Error: shader: 'attribute' is only valid in a vertex shader
   [2]
 
@@ -70,9 +70,9 @@ Binary operators on mismatched types are rejected.
   > let _ = [%shader.vertex {| output o : vec4; void { } |}];;
   > EOF
   $ ocamlc -c -ppx ./ppx_cli.exe c6.ml
-  File "c6.ml", line 1, characters 36-37:
+  File "c6.ml", line 1, characters 34-35:
   1 | let _ = [%shader.vertex {| output o : vec4; void { } |}];;
-                                          ^
+                                        ^
   Error: shader: 'output' is only valid in a fragment shader
   [2]
 
@@ -82,9 +82,9 @@ Unknown type names are rejected.
   > let _ = [%shader.vertex {| uniform x : bogus; void { } |}];;
   > EOF
   $ ocamlc -c -ppx ./ppx_cli.exe c7.ml
-  File "c7.ml", line 1, characters 41-46:
+  File "c7.ml", line 1, characters 39-44:
   1 | let _ = [%shader.vertex {| uniform x : bogus; void { } |}];;
-                                               ^^^^^
+                                             ^^^^^
   Error: shader: unknown type "bogus"
   [2]
 
@@ -94,9 +94,9 @@ The gl_ prefix is reserved for built-ins.
   > let _ = [%shader.vertex {| uniform gl_Foo : float; void { } |}];;
   > EOF
   $ ocamlc -c -ppx ./ppx_cli.exe c8.ml
-  File "c8.ml", line 1, characters 37-43:
+  File "c8.ml", line 1, characters 35-41:
   1 | let _ = [%shader.vertex {| uniform gl_Foo : float; void { } |}];;
-                                           ^^^^^^
+                                         ^^^^^^
   Error: shader: "gl_Foo" is reserved
   [2]
 
@@ -106,9 +106,9 @@ Assignment to an undeclared variable is rejected.
   > let _ = [%shader.vertex {| uniform u : float; void { zzz = 1.0; } |}];;
   > EOF
   $ ocamlc -c -ppx ./ppx_cli.exe c9.ml
-  File "c9.ml", line 1, characters 55-58:
+  File "c9.ml", line 1, characters 53-56:
   1 | let _ = [%shader.vertex {| uniform u : float; void { zzz = 1.0; } |}];;
-                                                             ^^^
+                                                           ^^^
   Error: shader: assignment to undeclared "zzz"
   [2]
 
@@ -119,8 +119,8 @@ are never assignable (checked again with a different payload shape).
   > let _ = [%shader.fragment {| varying v : vec3; void { v = vec3(0.0); } |}];;
   > EOF
   $ ocamlc -c -ppx ./ppx_cli.exe c10.ml
-  File "c10.ml", line 1, characters 56-57:
+  File "c10.ml", line 1, characters 54-55:
   1 | let _ = [%shader.fragment {| varying v : vec3; void { v = vec3(0.0); } |}];;
-                                                              ^
+                                                            ^
   Error: shader: cannot assign to fragment varying "v"
   [2]

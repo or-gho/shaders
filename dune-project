@@ -6,4 +6,7 @@
 
 (package
  (name shaders_of_ocaml)
- (synopsis "Shader library for OCaml"))
+ (synopsis "Shader library for OCaml")
+ (depends
+  (alcotest :with-test)
+  (qcheck :with-test)))

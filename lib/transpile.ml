@@ -796,7 +796,7 @@ module Wgsl = struct
     match s with
     | Stmt.Assign ((_, name), e) -> p1 ^ ref_of scope name ^ " = " ^ expr scope e ^ ";\n"
     | Stmt.Let (typ, name, e) ->
-      p1 ^ "let " ^ name ^ ": " ^ Types.wgsl_name typ ^ " = " ^ expr scope e ^ ";\n"
+      p1 ^ "var " ^ name ^ ": " ^ Types.wgsl_name typ ^ " = " ^ expr scope e ^ ";\n"
     | Stmt.Decl_var (typ, name, e) ->
       p1 ^ "var " ^ name ^ ": " ^ Types.wgsl_name typ ^ " = " ^ expr scope e ^ ";\n"
     | Stmt.Expr_stmt e -> p1 ^ "_ = " ^ expr scope e ^ ";\n"

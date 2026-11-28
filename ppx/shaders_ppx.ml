@@ -588,11 +588,8 @@ let expand ~kind ~ctxt ~loc payload_str =
   emit_payload payload
 ;;
 
-let payload_location str_loc s delim =
-  let offset = 2 + Option.fold ~none:0 ~some:String.length delim in
-  let start_pos =
-    { str_loc.loc_start with pos_cnum = str_loc.loc_start.pos_cnum + offset }
-  in
+let payload_location str_loc s _delim =
+  let start_pos = str_loc.loc_start in
   let pos = ref start_pos in
   String.iter
     (fun c ->
