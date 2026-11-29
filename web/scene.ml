@@ -254,9 +254,16 @@ let cube_vertex_data : float array =
   Array.of_list (List.rev !floats)
 ;;
 
+let cube_color_vertex_data =
+  Array.init (vertex_count * 6) (fun index ->
+    let vertex = index / 6 in
+    let component = index mod 6 in
+    cube_vertex_data.((vertex * stride_floats) + component))
+
 let vertex_data_for_scene = function
   | Textured -> textured_vertex_data
-  | Cube | Lighting | Procedural -> cube_vertex_data
+  | Lighting -> cube_vertex_data
+  | Cube | Procedural -> cube_color_vertex_data
 
 (* ------------------------------------------------------------------ *)
 (* Column-major mat4 helpers                                           *)
@@ -395,6 +402,9 @@ let setup gl scene =
   let data = vertex_data_for_scene scene in
   if stride_floats = 0 then failwith "Scene program has no vertex attributes";
   if Array.length data mod stride_floats <> 0 then failwith "Scene vertex data does not match its reflected layout";
+  let expected_vertex_count = if scene = Textured then 6 else vertex_count in
+  if Array.length data / stride_floats <> expected_vertex_count
+  then failwith "Scene vertex data has an unexpected vertex count";
   let vao = Gl_herness.create_vertex_array gl in
   Gl_herness.bind_vertex_array gl vao;
   let vbo = Gl_herness.create_buffer gl in

@@ -358,6 +358,8 @@ let render_frame_internal (frame : frame) canvas =
   (match vertex_uniforms with Some (_, group) -> set_bind_group pass 0 group | None -> ());
   (match fragment_uniforms with Some (_, group) -> set_bind_group pass 1 group | None -> ());
   let stride_bytes = List.fold_left (fun n attr -> n + (match attr.attribute_type with Vec2 -> 8 | Vec3 -> 12 | _ -> failwith "Unsupported WebGPU attribute type")) 0 frame.attributes in
+  if stride_bytes = 0 || vertex_size mod stride_bytes <> 0 then
+    failwith "WebGPU vertex data does not match its reflected attribute layout";
   let vertex_count = vertex_size / stride_bytes in
   draw pass vertex_count ();
   end_pass pass ();

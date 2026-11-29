@@ -87,9 +87,15 @@ try {
     if (mode !== 'textured') {
       assert.notDeepEqual(second, first, `${mode} center pixel did not change with angle`)
     }
+    if (mode === 'cube') {
+      assert.notDeepEqual(first, [13, 13, 20, 255], 'WebGL2 cube did not cover the center pixel')
+    }
 
     const webgpuFirst = await webgpuPixelAt(mode, 0.2)
     const webgpuSecond = await webgpuPixelAt(mode, 1.7)
+    if (mode === 'cube') {
+      assert.notDeepEqual(webgpuFirst, [13, 13, 20, 255], 'WebGPU cube did not cover the center pixel')
+    }
     if (mode === 'textured') {
       assert.notDeepEqual(webgpuFirst, [13, 13, 20, 255], 'WebGPU checkerboard did not cover center pixel')
       assert.notDeepEqual(first, [13, 13, 20, 255], 'WebGL checkerboard did not cover center pixel')
