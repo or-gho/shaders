@@ -67,6 +67,19 @@ type _ t =
   | V4div : vec4 t * vec4 t -> vec4 t
   | V4scale : float_s t * vec4 t -> vec4 t
   | V4neg : vec4 t -> vec4 t
+  (* ---------------- Component-wise vector min/max/clamp/mix ---------------- *)
+  | V2min : vec2 t * vec2 t -> vec2 t
+  | V2max : vec2 t * vec2 t -> vec2 t
+  | V2clamp : vec2 t * vec2 t * vec2 t -> vec2 t
+  | V2mix : vec2 t * vec2 t * float_s t -> vec2 t
+  | V3min : vec3 t * vec3 t -> vec3 t
+  | V3max : vec3 t * vec3 t -> vec3 t
+  | V3clamp : vec3 t * vec3 t * vec3 t -> vec3 t
+  | V3mix : vec3 t * vec3 t * float_s t -> vec3 t
+  | V4min : vec4 t * vec4 t -> vec4 t
+  | V4max : vec4 t * vec4 t -> vec4 t
+  | V4clamp : vec4 t * vec4 t * vec4 t -> vec4 t
+  | V4mix : vec4 t * vec4 t * float_s t -> vec4 t
   (* ---------------- Swizzles (component selection) ---------------- *)
   | V2x : vec2 t -> float_s t
   | V2y : vec2 t -> float_s t
@@ -237,23 +250,33 @@ let children (type a) (e : a t) : packed list =
   | Vec4_of_v2_ff (a, b, c) -> [ Pack a; Pack b; Pack c ]
   | Vec4_of_ffff (a, b, c, d) -> [ Pack a; Pack b; Pack c; Pack d ]
   (* vec2 arithmetic: vec2 * vec2 -> vec2 *)
-  | V2add (a, b) | V2sub (a, b) | V2mul (a, b) | V2div (a, b) -> [ Pack a; Pack b ]
+  | V2add (a, b) | V2sub (a, b) | V2mul (a, b) | V2div (a, b) | V2min (a, b) | V2max (a, b)
+    -> [ Pack a; Pack b ]
   | V2scale (a, b) -> [ Pack a; Pack b ]
   | Dot_v2 (a, b) -> [ Pack a; Pack b ]
+  | V2clamp (a, b, c) -> [ Pack a; Pack b; Pack c ]
+  | V2mix (a, b, c) -> [ Pack a; Pack b; Pack c ]
   (* vec3 arithmetic: vec3 * vec3 -> vec3 *)
   | V3add (a, b)
   | V3sub (a, b)
   | V3mul (a, b)
   | V3div (a, b)
+  | V3min (a, b)
+  | V3max (a, b)
   | Cross_v3 (a, b)
   | Reflect_v3 (a, b) -> [ Pack a; Pack b ]
   | V3scale (a, b) -> [ Pack a; Pack b ]
   | Dot_v3 (a, b) -> [ Pack a; Pack b ]
   | Distance_v3 (a, b) -> [ Pack a; Pack b ]
+  | V3clamp (a, b, c) -> [ Pack a; Pack b; Pack c ]
+  | V3mix (a, b, c) -> [ Pack a; Pack b; Pack c ]
   (* vec4 arithmetic: vec4 * vec4 -> vec4 *)
-  | V4add (a, b) | V4sub (a, b) | V4mul (a, b) | V4div (a, b) -> [ Pack a; Pack b ]
+  | V4add (a, b) | V4sub (a, b) | V4mul (a, b) | V4div (a, b) | V4min (a, b) | V4max (a, b)
+    -> [ Pack a; Pack b ]
   | V4scale (a, b) -> [ Pack a; Pack b ]
   | Dot_v4 (a, b) -> [ Pack a; Pack b ]
+  | V4clamp (a, b, c) -> [ Pack a; Pack b; Pack c ]
+  | V4mix (a, b, c) -> [ Pack a; Pack b; Pack c ]
   (* matrix ops *)
   | Mat2_mul_vec2 (a, b) -> [ Pack a; Pack b ]
   | Mat3_mul_vec3 (a, b) -> [ Pack a; Pack b ]
@@ -344,6 +367,18 @@ let ty (type a) : a t -> a Types.t = function
   | V4div (_, _) -> Types.Vec4
   | V4scale (_, _) -> Types.Vec4
   | V4neg _ -> Types.Vec4
+  | V2min (_, _) -> Types.Vec2
+  | V2max (_, _) -> Types.Vec2
+  | V2clamp (_, _, _) -> Types.Vec2
+  | V2mix (_, _, _) -> Types.Vec2
+  | V3min (_, _) -> Types.Vec3
+  | V3max (_, _) -> Types.Vec3
+  | V3clamp (_, _, _) -> Types.Vec3
+  | V3mix (_, _, _) -> Types.Vec3
+  | V4min (_, _) -> Types.Vec4
+  | V4max (_, _) -> Types.Vec4
+  | V4clamp (_, _, _) -> Types.Vec4
+  | V4mix (_, _, _) -> Types.Vec4
   | V2x _ -> Types.Float
   | V2y _ -> Types.Float
   | V3x _ -> Types.Float

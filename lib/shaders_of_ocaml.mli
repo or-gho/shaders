@@ -299,6 +299,95 @@ module E : sig
   val texture2d : sampler2d expr -> vec2 expr -> vec4 expr
   val texture2d_lod : sampler2d expr -> vec2 expr -> float_s expr -> vec4 expr
   val texture_cube : sampler_cube expr -> vec3 expr -> vec4 expr
+
+  (** {2 Scoped math operators}
+
+      Open a submodule locally for GLSL-like math: [E.V3.( ... )].
+      Operators are per-domain — {!F} for float scalars, {!V2} / {!V3}
+      / {!V4} for vectors; the same surface also exists as named
+      functions on {!E} (e.g. {!add_v3}, {!scale_v3}) for callers that
+      prefer them. Scalar-vector ops take the vector on the left
+      ([v *. s], [v /. s]); scalar-left multiply is identical by
+      commutativity, and scalar-left division remains {!sdiv_v*}. *)
+
+  module F : sig
+    (** Float scalar arithmetic and math. *)
+    val ( + ) : float_s expr -> float_s expr -> float_s expr
+
+    val ( - ) : float_s expr -> float_s expr -> float_s expr
+    val ( * ) : float_s expr -> float_s expr -> float_s expr
+    val ( / ) : float_s expr -> float_s expr -> float_s expr
+    val ( ~- ) : float_s expr -> float_s expr
+    val min : float_s expr -> float_s expr -> float_s expr
+    val max : float_s expr -> float_s expr -> float_s expr
+    val clamp : float_s expr -> float_s expr -> float_s expr -> float_s expr
+    val mix : float_s expr -> float_s expr -> float_s expr -> float_s expr
+    val abs : float_s expr -> float_s expr
+    val floor : float_s expr -> float_s expr
+    val fract : float_s expr -> float_s expr
+    val smoothstep : float_s expr -> float_s expr -> float_s expr -> float_s expr
+  end
+
+  module V2 : sig
+    (** vec2 component-wise arithmetic. [*.]/[/.] scale by a scalar. *)
+    val ( + ) : vec2 expr -> vec2 expr -> vec2 expr
+
+    val ( - ) : vec2 expr -> vec2 expr -> vec2 expr
+    val ( * ) : vec2 expr -> vec2 expr -> vec2 expr
+    val ( / ) : vec2 expr -> vec2 expr -> vec2 expr
+    val ( ~- ) : vec2 expr -> vec2 expr
+    val ( *. ) : vec2 expr -> float_s expr -> vec2 expr
+    val ( /. ) : vec2 expr -> float_s expr -> vec2 expr
+    val dot : vec2 expr -> vec2 expr -> float_s expr
+    val normalize : vec2 expr -> vec2 expr
+    val length : vec2 expr -> float_s expr
+    val splat : float_s expr -> vec2 expr
+    val min : vec2 expr -> vec2 expr -> vec2 expr
+    val max : vec2 expr -> vec2 expr -> vec2 expr
+    val clamp : vec2 expr -> vec2 expr -> vec2 expr -> vec2 expr
+    val mix : vec2 expr -> vec2 expr -> float_s expr -> vec2 expr
+  end
+
+  module V3 : sig
+    (** vec3 component-wise arithmetic. [*.]/[/.] scale by a scalar. *)
+    val ( + ) : vec3 expr -> vec3 expr -> vec3 expr
+
+    val ( - ) : vec3 expr -> vec3 expr -> vec3 expr
+    val ( * ) : vec3 expr -> vec3 expr -> vec3 expr
+    val ( / ) : vec3 expr -> vec3 expr -> vec3 expr
+    val ( ~- ) : vec3 expr -> vec3 expr
+    val ( *. ) : vec3 expr -> float_s expr -> vec3 expr
+    val ( /. ) : vec3 expr -> float_s expr -> vec3 expr
+    val dot : vec3 expr -> vec3 expr -> float_s expr
+    val cross : vec3 expr -> vec3 expr -> vec3 expr
+    val normalize : vec3 expr -> vec3 expr
+    val length : vec3 expr -> float_s expr
+    val splat : float_s expr -> vec3 expr
+    val min : vec3 expr -> vec3 expr -> vec3 expr
+    val max : vec3 expr -> vec3 expr -> vec3 expr
+    val clamp : vec3 expr -> vec3 expr -> vec3 expr -> vec3 expr
+    val mix : vec3 expr -> vec3 expr -> float_s expr -> vec3 expr
+  end
+
+  module V4 : sig
+    (** vec4 component-wise arithmetic. [*.]/[/.] scale by a scalar. *)
+    val ( + ) : vec4 expr -> vec4 expr -> vec4 expr
+
+    val ( - ) : vec4 expr -> vec4 expr -> vec4 expr
+    val ( * ) : vec4 expr -> vec4 expr -> vec4 expr
+    val ( / ) : vec4 expr -> vec4 expr -> vec4 expr
+    val ( ~- ) : vec4 expr -> vec4 expr
+    val ( *. ) : vec4 expr -> float_s expr -> vec4 expr
+    val ( /. ) : vec4 expr -> float_s expr -> vec4 expr
+    val dot : vec4 expr -> vec4 expr -> float_s expr
+    val normalize : vec4 expr -> vec4 expr
+    val length : vec4 expr -> float_s expr
+    val splat : float_s expr -> vec4 expr
+    val min : vec4 expr -> vec4 expr -> vec4 expr
+    val max : vec4 expr -> vec4 expr -> vec4 expr
+    val clamp : vec4 expr -> vec4 expr -> vec4 expr -> vec4 expr
+    val mix : vec4 expr -> vec4 expr -> float_s expr -> vec4 expr
+  end
 end
 
 (** {1 Statements}

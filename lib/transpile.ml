@@ -304,6 +304,24 @@ module Glsl = struct
       paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
     | Expr.V4neg a ->
       paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
+    | Expr.V2min (a, b) -> "min(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+    | Expr.V2max (a, b) -> "max(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+    | Expr.V2clamp (a, lo, hi) ->
+      "clamp(" ^ go p_low a ^ ", " ^ go p_low lo ^ ", " ^ go p_low hi ^ ")"
+    | Expr.V2mix (a, b, t) ->
+      "mix(" ^ go p_low a ^ ", " ^ go p_low b ^ ", " ^ go p_low t ^ ")"
+    | Expr.V3min (a, b) -> "min(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+    | Expr.V3max (a, b) -> "max(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+    | Expr.V3clamp (a, lo, hi) ->
+      "clamp(" ^ go p_low a ^ ", " ^ go p_low lo ^ ", " ^ go p_low hi ^ ")"
+    | Expr.V3mix (a, b, t) ->
+      "mix(" ^ go p_low a ^ ", " ^ go p_low b ^ ", " ^ go p_low t ^ ")"
+    | Expr.V4min (a, b) -> "min(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+    | Expr.V4max (a, b) -> "max(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+    | Expr.V4clamp (a, lo, hi) ->
+      "clamp(" ^ go p_low a ^ ", " ^ go p_low lo ^ ", " ^ go p_low hi ^ ")"
+    | Expr.V4mix (a, b, t) ->
+      "mix(" ^ go p_low a ^ ", " ^ go p_low b ^ ", " ^ go p_low t ^ ")"
     | Expr.V2x v -> go p_post v ^ ".x"
     | Expr.V2y v -> go p_post v ^ ".y"
     | Expr.V3x v -> go p_post v ^ ".x"
@@ -780,6 +798,21 @@ module Wgsl = struct
       paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
     | Expr.V4neg a ->
       paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
+    | Expr.V2min (a, b) -> "min(" ^ go0 a ^ ", " ^ go0 b ^ ")"
+    | Expr.V2max (a, b) -> "max(" ^ go0 a ^ ", " ^ go0 b ^ ")"
+    | Expr.V2clamp (a, lo, hi) -> "clamp(" ^ go0 a ^ ", " ^ go0 lo ^ ", " ^ go0 hi ^ ")"
+    | Expr.V2mix (a, b, t) ->
+      "mix(" ^ go0 a ^ ", " ^ go0 b ^ ", vec2<f32>(" ^ go0 t ^ "))"
+    | Expr.V3min (a, b) -> "min(" ^ go0 a ^ ", " ^ go0 b ^ ")"
+    | Expr.V3max (a, b) -> "max(" ^ go0 a ^ ", " ^ go0 b ^ ")"
+    | Expr.V3clamp (a, lo, hi) -> "clamp(" ^ go0 a ^ ", " ^ go0 lo ^ ", " ^ go0 hi ^ ")"
+    | Expr.V3mix (a, b, t) ->
+      "mix(" ^ go0 a ^ ", " ^ go0 b ^ ", vec3<f32>(" ^ go0 t ^ "))"
+    | Expr.V4min (a, b) -> "min(" ^ go0 a ^ ", " ^ go0 b ^ ")"
+    | Expr.V4max (a, b) -> "max(" ^ go0 a ^ ", " ^ go0 b ^ ")"
+    | Expr.V4clamp (a, lo, hi) -> "clamp(" ^ go0 a ^ ", " ^ go0 lo ^ ", " ^ go0 hi ^ ")"
+    | Expr.V4mix (a, b, t) ->
+      "mix(" ^ go0 a ^ ", " ^ go0 b ^ ", vec4<f32>(" ^ go0 t ^ "))"
     | Expr.V2x v -> go p_post v ^ ".x"
     | Expr.V2y v -> go p_post v ^ ".y"
     | Expr.V3x v -> go p_post v ^ ".x"

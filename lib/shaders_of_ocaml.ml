@@ -315,6 +315,77 @@ module E = struct
   let texture2d s uv = Expr.Texture2D (s, uv)
   let texture2d_lod s uv lod = Expr.Texture2D_lod (s, uv, lod)
   let texture_cube s dir = Expr.TextureCube (s, dir)
+
+  module F = struct
+    let ( + ) = add_f
+    let ( - ) = sub_f
+    let ( * ) = mul_f
+    let ( / ) = div_f
+    let ( ~- ) = neg_f
+    let min = min_f
+    let max = max_f
+    let clamp = clamp_f
+    let mix = mix_f
+    let abs = abs_f
+    let floor = floor_f
+    let fract = fract_f
+    let smoothstep = smoothstep_f
+  end
+
+  module V2 = struct
+    let ( + ) = add_v2
+    let ( - ) = sub_v2
+    let ( * ) = mul_v2
+    let ( / ) = div_v2
+    let ( ~- ) = neg_v2
+    let ( *. ) v s = scale_v2 s v
+    let ( /. ) v s = divs_v2 v s
+    let dot a b = Expr.Dot_v2 (a, b)
+    let normalize v = Expr.Normalize_v2 v
+    let length v = Expr.Length_v2 v
+    let splat = vec2_splat
+    let min a b = Expr.V2min (a, b)
+    let max a b = Expr.V2max (a, b)
+    let clamp a lo hi = Expr.V2clamp (a, lo, hi)
+    let mix a b t = Expr.V2mix (a, b, t)
+  end
+
+  module V3 = struct
+    let ( + ) = add_v3
+    let ( - ) = sub_v3
+    let ( * ) = mul_v3
+    let ( / ) = div_v3
+    let ( ~- ) = neg_v3
+    let ( *. ) v s = scale_v3 s v
+    let ( /. ) v s = divs_v3 v s
+    let dot = dot3
+    let cross = cross3
+    let normalize = normalize3
+    let length = length3
+    let splat = vec3_splat
+    let min a b = Expr.V3min (a, b)
+    let max a b = Expr.V3max (a, b)
+    let clamp a lo hi = Expr.V3clamp (a, lo, hi)
+    let mix a b t = Expr.V3mix (a, b, t)
+  end
+
+  module V4 = struct
+    let ( + ) = add_v4
+    let ( - ) = sub_v4
+    let ( * ) = mul_v4
+    let ( / ) = div_v4
+    let ( ~- ) = neg_v4
+    let ( *. ) v s = scale_v4 s v
+    let ( /. ) v s = divs_v4 v s
+    let dot a b = Expr.Dot_v4 (a, b)
+    let normalize v = Expr.Normalize_v4 v
+    let length v = Expr.Length_v4 v
+    let splat = vec4_splat
+    let min a b = Expr.V4min (a, b)
+    let max a b = Expr.V4max (a, b)
+    let clamp a lo hi = Expr.V4clamp (a, lo, hi)
+    let mix a b t = Expr.V4mix (a, b, t)
+  end
 end
 
 (* ---- Statements ---- *)

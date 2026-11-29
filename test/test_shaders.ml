@@ -446,17 +446,21 @@ let kitchen_fragment =
   Fragment.body
     fb
     (let open S.Syntax in
+     let open E.V3 in
      let* te = E.texture2d tex v_uv in
-     let* ke = E.clamp_f (E.fract_f time) (E.float 0.0) (E.float 1.0) in
-     [ frag_color
-       <-- E.vec4
-             (E.add_f
-                (E.mul_f (E.v4x te) (E.v3x v_color))
-                (E.mul_f (E.v4y te) (E.v3y v_color)))
-             (E.add_f (E.mul_f (E.v4z te) (E.v3z v_color)) ke)
-             (E.mul_f (E.v4w te) (E.v3x v_color))
-             (E.v4w te)
-     ; S.eval (E.texture2d_lod tex v_uv ke)
+     let* ke = E.F.(clamp (fract time) (E.float 0.0) (E.float 1.0)) in
+     let* n = normalize v_color in
+     let* shade =
+       clamp
+         ((v_color *. ke) + (cross n (splat ke) *. dot n v_color))
+         (splat (E.float 0.0))
+         (splat (E.float 1.0))
+     in
+     let* lw = E.F.(E.V3.length shade * ke) in
+     let* rgb = mix shade (max shade (min v_color (splat ke))) lw in
+     let* out4 = E.V4.(mix te (splat (E.float 1.0)) ke) in
+     [ frag_color <-- E.vec4 (E.v3x rgb) (E.v3y rgb) (E.v3z rgb) (E.v4w out4)
+     ; S.eval (E.texture2d_lod tex E.V2.(v_uv *. ke) ke)
      ; S.if_ (E.lt_f (E.v3x v_color) (E.float 0.0)) ~then_:[ S.discard ] ~else_:[]
      ])
 ;;
