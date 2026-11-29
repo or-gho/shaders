@@ -162,7 +162,7 @@ let create_pipeline device (frame : frame) =
         attrs
     in
     let array_stride = List.fold_left (fun n attr -> n + (match attr.attribute_type with Vec2 -> 8 | Vec3 -> 12 | _ -> failwith "Unsupported WebGPU attribute type")) 0 attrs in
-    let buffer_layout = [%mel.obj { arrayStride = array_stride; stepMode = "vertex"; attributes }] in
+    let buffer_layout = [%mel.obj { arrayStride = array_stride; stepMode = "vertex"; attributes = Array.of_list attributes }] in
     let vertex = vertex_state ~module_:vertex_module ~entryPoint:"main" ~buffers:[|buffer_layout|] in
     let color_target = [%mel.obj { format = "rgba8unorm" }] in
     let fragment = fragment_state ~module_:fragment_module ~entryPoint:"main" ~targets:[|color_target|] in
