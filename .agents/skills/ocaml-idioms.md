@@ -28,6 +28,8 @@ Following TigerBeetle's "It Takes Two to Contract": every `.mli` boundary docume
 - **Producer side:** smart constructors / PPX checker reject bad input with located or `invalid_arg` errors (`Shader.check_name`, `check_not_array`, `Ty.array`, `E.array` arity, PPX `raise_err`).
 - **Consumer side:** IR consumers re-validate before use (`Transpile` checks `Shader.t` decl hygiene, `Fn_def` placement, control-flow scoping, and `Call`/`Fn_apply` resolution; `Compile.pair` re-checks the varying interface).
 - Internal `assert false` is acceptable only for GADT-impossible cases (e.g., `Types.array_elem` on a non-`Array` phantom); prefer named helpers over repeated matches.
+- **Mirrored validation tables:** when a producer and consumer live in different libraries that cannot depend on each other (the standalone `ppxlib` PPX vs `shaders_utils`), duplicate the rule tables (`glsl_keywords`/`wgsl_keywords`/`is_generated_prefix` in `shaders_ppx_ast.ml` mirror `shader.ml`) with a keep-in-sync comment, and unify call sites behind one helper (`check_decl_name`/`check_local_name`).
+- **Bundling threaded state:** when a recursive emitter threads many parameters, group fixed context into one record (`emit_ctx`) and scope-varying state into another (`emit_scope`), destructure at function entry, and recurse with `{ scope with field = ... }` record updates — keeps call sites one-line and bodies untouched.
 
 ## 4. Coding Style & Anti-Patterns to Avoid
 - **No Python/TypeScript Patterns:**

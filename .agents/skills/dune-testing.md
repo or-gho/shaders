@@ -60,7 +60,7 @@ Missing validator binaries **fail loudly** — never silently skip shader valida
 - **Structure:** Compare random sequences of commands against a minimal pure-OCaml reference state model, verifying preconditions, postconditions, and state invariants after every step.
 
 ### D. Cram Tests (`.t`) & External Oracles
-- **Use for:** End-to-end CLI workflows, PPX error spans (`test/ppx_errors.t` runs `ocamlc -ppx ./ppx_cli.exe` per case and snapshots located `shader:` diagnostics), and external validator checks (`naga`, `glslangValidator`).
+- **Use for:** End-to-end CLI workflows, PPX error spans (`test/ppx_errors.t` runs `ocamlc -ppx ./ppx_cli.exe` per case and snapshots located `shader:` diagnostics — including reserved-name rejections for GLSL/WGSL keywords and `_lN`/`_pN`/`_fN` generated prefixes), and external validator checks (`naga`, `glslangValidator`).
 - **Strict validation mode:** When running external shader compilers in validation tests, missing required validator binaries must fail loudly rather than silently skipping checks.
 
 ## 5. Two-Party Contract "Airlocks"

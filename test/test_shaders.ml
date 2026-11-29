@@ -393,7 +393,7 @@ let ppx_locals_fragment =
          vec4 wn = -w;
          vec2 un = -uv;
          vec3 vn = -base;
-         float fn = -(t + 0.5);
+         float fneg = -(t + 0.5);
          int ineg = -i;
          float acc = 0.0;
          if (flag || t <= 0.1) {
@@ -406,7 +406,7 @@ let ppx_locals_fragment =
          frag_color = vec4(
            base * (0.25 + acc) + dbl * 0.1 + prod * 0.01 + quot * 0.1
            + vec3(wn.x, un.x, vn.x) * 0.001
-           + vec3(fn, float(ineg), uv.y) * 0.01,
+           + vec3(fneg, float(ineg), uv.y) * 0.01,
            1.0);
        } |}]
 ;;

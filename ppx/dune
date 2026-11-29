@@ -2,6 +2,7 @@
  (name shaders_ppx)
  (public_name shaders_of_ocaml.ppx)
  (kind ppx_rewriter)
+ (wrapped false)
  (libraries ppxlib)
  (preprocess
   (pps ppxlib.metaquot)))

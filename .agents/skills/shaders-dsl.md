@@ -34,6 +34,7 @@ let fragment_shader =
 - Bodies: type-first locals (incl. `T name[N] = T[N](...)`), `w[i]` reads/writes/`op=`/`++`, reassignment, compound assigns, `++`/`--`, swizzle writes (`v.xy = e`, `v.rgb *= 0.5`, `v.x++`), `for`/`while` + `break`/`continue`, `if`/`else`, `discard`, helpers with `return`, splats, swizzles.
 - Swizzle writes: float `vec2`/`vec3`/`vec4` only, unique in-range mask components, writable locals/varyings/outputs/`gl_Position`; lowered via temp snapshot + whole-vector rebuild (WGSL forbids swizzle assignment).
 - Helpers cannot read varyings/attributes/outputs/`frag_coord()`/`gl_Position` — pass as params. `break`/`continue` rejected inside helpers and outside loops.
+- PPX internals live in `ppx/shaders_ppx_{ast,parse,check,emit}.ml` behind a thin `shaders_ppx.ml` entrypoint. Name validation is unified in `check_decl_name`/`check_local_name` (`shaders_ppx_check.ml`) and mirrors `Shader.check_name`'s full reserved set — `gl_`/`__` prefixes, GLSL+WGSL keywords, and generated `_lN`/`_pN`/`_fN` — so bad names are located PPX errors, not runtime `Invalid_argument`s.
 
 ## 3. Stage Rules (Enforced by Types, PPX, and the IR airlock)
 - `attribute`, `uniform`, and fragment `varying` inputs are **read-only**—never assign to them.

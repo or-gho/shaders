@@ -662,3 +662,52 @@ initializer must be an array constructor.
   Error: shader: array local "v" must be initialized with an array constructor
          T[N](...)
   [2]
+
+GLSL keywords are reserved in declarations (previously these slipped
+through to a runtime Invalid_argument from the façade).
+
+  $ cat > c55.ml <<'EOF'
+  > let _ = [%shader.fragment {| uniform discard : float; void { } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c55.ml
+  File "c55.ml", line 1, characters 37-44:
+  1 | let _ = [%shader.fragment {| uniform discard : float; void { } |}];;
+                                           ^^^^^^^
+  Error: shader: "discard" is reserved
+  [2]
+
+WGSL-only keywords are reserved too.
+
+  $ cat > c57.ml <<'EOF'
+  > let _ = [%shader.fragment {| uniform fn : float; void { } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c57.ml
+  File "c57.ml", line 1, characters 37-39:
+  1 | let _ = [%shader.fragment {| uniform fn : float; void { } |}];;
+                                           ^^
+  Error: shader: "fn" is reserved
+  [2]
+
+Generated-name prefixes are reserved in declarations.
+
+  $ cat > c56.ml <<'EOF'
+  > let _ = [%shader.vertex {| uniform _l1 : float; void { } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c56.ml
+  File "c56.ml", line 1, characters 35-38:
+  1 | let _ = [%shader.vertex {| uniform _l1 : float; void { } |}];;
+                                         ^^^
+  Error: shader: "_l1" is reserved
+  [2]
+
+Locals reject every generated prefix, not just [_pN].
+
+  $ cat > c58.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { float _f3 = 1.0; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c58.ml
+  File "c58.ml", line 1, characters 42-45:
+  1 | let _ = [%shader.fragment {| void { float _f3 = 1.0; } |}];;
+                                                ^^^
+  Error: shader: "_f3" is reserved
+  [2]
