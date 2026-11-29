@@ -1,8 +1,6 @@
 open Webapi.Dom
 open Shaders_of_ocaml
 
-external set_window_property : 'a -> string -> 'b -> unit = "" [@@mel.set_index]
-
 type gl
 type gl_shader
 type gl_program
@@ -11,6 +9,13 @@ type gl_vao
 type gl_uniform_location
 type gl_texture
 type webgl_active_info
+type navigator
+type clipboard
+
+external set_window_property : 'a -> string -> 'b -> unit = "" [@@mel.set_index]
+external get_navigator : 'a -> navigator = "navigator" [@@mel.get]
+external get_clipboard : navigator -> clipboard Js.Nullable.t = "clipboard" [@@mel.get]
+external write_text : string -> (clipboard[@mel.this]) -> unit Js.Promise.t = "writeText" [@@mel.send]
 
 type reflected_attribute =
   { source_attribute : attribute
@@ -329,4 +334,9 @@ let read_center_pixel gl ~width ~height =
 
 let expose_render_frame render_frame =
   set_window_property window "__renderFrame" render_frame
+
+let copy_source text =
+  match Js.Nullable.toOption (get_clipboard (get_navigator window)) with
+  | None -> Option.none
+  | Some clipboard -> Option.some (write_text text clipboard)
 ;;

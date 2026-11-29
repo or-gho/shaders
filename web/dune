@@ -12,3 +12,10 @@
  (targets index.html)
  (action
   (copy %{deps} %{targets})))
+
+(rule
+ (alias web)
+ (deps site/studio.css)
+ (targets studio.css)
+ (action
+  (copy %{deps} %{targets})))

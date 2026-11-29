@@ -295,29 +295,39 @@ let mat4_translate_z z =
   [| 1.0; 0.0; 0.0; 0.0; 0.0; 1.0; 0.0; 0.0; 0.0; 0.0; 1.0; 0.0; 0.0; 0.0; z; 1.0 |]
 ;;
 
-let model_for angle = mat4_mul (mat4_rot_x 0.35) (mat4_rot_y angle)
+let model_for ?(yaw = 0.0) ?(pitch = 0.0) angle =
+  mat4_mul (mat4_rot_x (0.35 +. pitch)) (mat4_rot_y (angle +. yaw))
 
-let mvp_for angle =
+let mvp_for ?(yaw = 0.0) ?(pitch = 0.0) ?(zoom = 1.0) angle =
   let aspect = 640.0 /. 480.0 in
   let proj = mat4_perspective (60.0 *. Float.pi /. 180.0) aspect 0.1 10.0 in
-  let view = mat4_translate_z (-3.0) in
-  mat4_mul proj (mat4_mul view (model_for angle))
+  let view = mat4_translate_z (-3.0 /. max 0.25 (min 4.0 zoom)) in
+  mat4_mul proj (mat4_mul view (model_for ~yaw ~pitch angle))
 ;;
 
-let render_frame_webgpu ~scene ~angle ~time =
+let webgpu_frame ?(yaw = 0.0) ?(pitch = 0.0) ?(zoom = 1.0) ~scene ~angle ~time () =
   let shader_program = program ~backend:WGSL scene in
-  Webgpu.render_frame
-    { Webgpu.vertex_source = shader_program.vertex
-    ; fragment_source = shader_program.fragment
-    ; attributes = shader_program.attributes
-    ; uniforms = shader_program.uniforms
-    ; vertex_data = Js.Typed_array.Float32Array.make (vertex_data_for_scene scene)
-    ; mvp = Js.Typed_array.Float32Array.make (mvp_for angle)
-    ; model = Js.Typed_array.Float32Array.make (model_for angle)
-    ; time
-    ; width = 640
-    ; height = 480
-    }
+  { Webgpu.vertex_source = shader_program.vertex
+  ; fragment_source = shader_program.fragment
+  ; attributes = shader_program.attributes
+  ; uniforms = shader_program.uniforms
+  ; vertex_data = Js.Typed_array.Float32Array.make (vertex_data_for_scene scene)
+  ; mvp = Js.Typed_array.Float32Array.make (mvp_for ~yaw ~pitch ~zoom angle)
+  ; model = Js.Typed_array.Float32Array.make (model_for ~yaw ~pitch angle)
+  ; time
+  ; width = 640
+  ; height = 480
+  }
+;;
+
+let render_frame_webgpu ?(yaw = 0.0) ?(pitch = 0.0) ?(zoom = 1.0) ~scene ~angle ~time () =
+  Webgpu.render_frame (webgpu_frame ~yaw ~pitch ~zoom ~scene ~angle ~time ())
+;;
+
+let render_canvas_webgpu ?(yaw = 0.0) ?(pitch = 0.0) ?(zoom = 1.0) canvas ~scene ~angle ~time () =
+  Webgpu.render_canvas
+    (webgpu_frame ~yaw ~pitch ~zoom ~scene ~angle ~time ())
+    canvas
 ;;
 
 (* ------------------------------------------------------------------ *)
@@ -439,20 +449,28 @@ let get_gpu gl scene =
     gpu
 ;;
 
+let webgl_uniform_activity gl scene =
+  let gpu = get_gpu gl scene in
+  List.map
+    (fun (binding : Gl_herness.reflected_uniform) ->
+       binding.source_uniform.uniform_name, Option.is_some binding.uniform_location)
+    gpu.program.uniforms
+;;
+
 (* ------------------------------------------------------------------ *)
 (* Frame                                                               *)
 (* ------------------------------------------------------------------ *)
 
-let render_frame gl ~scene ~width ~height ~angle ~time =
+let render_frame ?(yaw = 0.0) ?(pitch = 0.0) ?(zoom = 1.0) gl ~scene ~width ~height ~angle ~time =
   let gpu = get_gpu gl scene in
   Gl_herness.use_program gl gpu.program.handle;
   Option.iter
     (fun loc -> Gl_herness.uniform_matrix_4fv gl loc false
-      (Js.Typed_array.Float32Array.make (mvp_for angle)))
+      (Js.Typed_array.Float32Array.make (mvp_for ~yaw ~pitch ~zoom angle)))
     gpu.mvp_loc;
   Option.iter
     (fun loc -> Gl_herness.uniform_matrix_4fv gl loc false
-      (Js.Typed_array.Float32Array.make (model_for angle)))
+      (Js.Typed_array.Float32Array.make (model_for ~yaw ~pitch angle)))
     gpu.model_loc;
   Option.iter (fun loc -> Gl_herness.uniform_1f gl loc time) gpu.time_loc;
   (match gpu.texture with

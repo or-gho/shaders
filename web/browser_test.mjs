@@ -103,8 +103,59 @@ try {
     }
   }
 
+  const sourcePanels = page.locator('.inspector .code-panel pre')
+  assert.ok((await sourcePanels.count()) >= 4, 'expected vertex/fragment source for both backends')
+  const sources = await page.locator('.inspector').first().innerText()
+  assert.match(sources, /#version 300 es/, 'GLSL_ES source is not shown')
+  assert.match(sources, /@vertex/, 'WGSL source is not shown')
+  const reflection = await page.locator('.reflection').innerText()
+  assert.match(reflection, /Attributes/, 'attribute reflection table is missing')
+  assert.match(reflection, /Uniforms/, 'uniform reflection table is missing')
+  assert.match(reflection, /\bmvp\b/, 'uniform metadata did not update for the selected scene')
+
+  await page.selectOption('#scene', 'cube')
+  await page.selectOption('#backend', 'webgl')
+  await page.waitForFunction(() => {
+    const status = document.querySelector('#status')?.textContent ?? ''
+    return status.includes('WebGL2 active') && status.includes('scene: cube')
+  })
+  const glCanvas = page.locator('#preview-webgl')
+  const defaultView = await glCanvas.screenshot()
+  const box = await glCanvas.boundingBox()
+  assert.ok(box, 'WebGL preview canvas is not visible')
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width / 2 + 70, box.y + box.height / 2 + 30)
+  await page.mouse.up()
+  await page.waitForFunction(() =>
+    document.querySelector('#status')?.textContent.includes('camera(yaw=0.70'))
+  const orbitedView = await glCanvas.screenshot()
+  assert.notEqual(orbitedView, defaultView, 'camera drag did not change the preview')
+  await page.click('#reset-camera')
+  await page.waitForFunction(() =>
+    document.querySelector('#status')?.textContent.includes('camera(yaw=0.00 pitch=0.00 zoom=1.00'))
+  const resetView = await glCanvas.screenshot()
+  assert.notEqual(resetView, orbitedView, 'Reset Camera did not restore the preview orientation')
+
+  await page.selectOption('#backend', 'webgpu')
+  await page.waitForFunction(() =>
+    document.querySelector('#status')?.textContent.includes('WebGPU preview active'))
+  assert.equal(
+    await page.locator('#preview-webgpu').evaluate((canvas) => getComputedStyle(canvas).display),
+    'block',
+    'WebGPU preview canvas is not visible after switching backends',
+  )
+  assert.equal(
+    await page.locator('#preview-webgl').evaluate((canvas) => getComputedStyle(canvas).display),
+    'none',
+    'WebGL2 and WebGPU preview canvases must not be visible together',
+  )
+  await page.selectOption('#backend', 'webgl')
+  await page.waitForFunction(() =>
+    document.querySelector('#status')?.textContent.includes('WebGL2 active'))
+
   assert.deepEqual(errors, [], `browser console/runtime errors:\n${errors.join('\n')}`)
-  console.log('WebGL2 and WebGPU scenes rendered; all center pixels changed with angle.')
+  console.log('Shader Studio controls and WebGL2/WebGPU scene rendering passed.')
 } finally {
   await browser?.close()
   if (server.exitCode === null) {

@@ -23,6 +23,7 @@ type queue
 type gpu_error
 type gpu_sampler
 type bind_group_entry
+type gpu_canvas_context
 
 let buffer_usage_map_read = 0x0001
 let buffer_usage_copy_src = 0x0004
@@ -37,6 +38,7 @@ let map_mode_read = 0x0001
 
 external get_navigator : 'a -> navigator = "navigator" [@@mel.get]
 external get_gpu : navigator -> navigator_gpu Js.nullable = "gpu" [@@mel.get]
+external preferred_canvas_format : navigator_gpu -> unit -> string = "getPreferredCanvasFormat" [@@mel.send]
 external request_adapter : navigator_gpu -> unit -> adapter Js.nullable Js.Promise.t = "requestAdapter" [@@mel.send]
 external request_device : adapter -> unit -> device Js.nullable Js.Promise.t = "requestDevice" [@@mel.send]
 external create_shader_module : device -> 'a -> shader_module = "createShaderModule" [@@mel.send]
@@ -63,6 +65,9 @@ external create_view : gpu_texture -> unit -> texture_view = "createView" [@@mel
 external create_bind_group : device -> 'a -> bind_group = "createBindGroup" [@@mel.send]
 external get_bind_group_layout : render_pipeline -> int -> bind_group_layout = "getBindGroupLayout" [@@mel.send]
 external create_texture_view : gpu_texture -> unit -> texture_view = "createView" [@@mel.send]
+external get_webgpu_context : Webapi.Dom.Element.t -> string -> gpu_canvas_context Js.Nullable.t = "getContext" [@@mel.send]
+external configure_canvas_context : gpu_canvas_context -> 'a -> unit = "configure" [@@mel.send]
+external get_current_texture : gpu_canvas_context -> unit -> gpu_texture = "getCurrentTexture" [@@mel.send]
 external create_command_encoder : device -> unit -> command_encoder = "createCommandEncoder" [@@mel.send]
 external begin_render_pass : command_encoder -> 'a -> render_pass_encoder = "beginRenderPass" [@@mel.send]
 external set_pipeline : render_pass_encoder -> render_pipeline -> unit = "setPipeline" [@@mel.send]
@@ -94,6 +99,9 @@ type frame =
   }
 
 let device_cache : device Js.Promise.t option ref = ref None
+
+let available () =
+  Js.Nullable.toOption (get_gpu (get_navigator Webapi.Dom.window)) <> None
 
 let get_device () : device Js.Promise.t =
   match !device_cache with
@@ -138,8 +146,8 @@ let checked_shader_module device code label =
     in
     failwith (label ^ " WGSL compilation failed:\n" ^ details)
 
-let create_pipeline device (frame : frame) =
-  let cache_key = frame.vertex_source ^ "\000" ^ frame.fragment_source in
+let create_pipeline device (frame : frame) ~target_format =
+  let cache_key = frame.vertex_source ^ "\000" ^ frame.fragment_source ^ "\000" ^ target_format in
   match Hashtbl.find_opt pipeline_cache cache_key with
   | Some pipeline -> Js.Promise.resolve pipeline
   | None ->
@@ -164,7 +172,7 @@ let create_pipeline device (frame : frame) =
     let array_stride = List.fold_left (fun n attr -> n + (match attr.attribute_type with Vec2 -> 8 | Vec3 -> 12 | _ -> failwith "Unsupported WebGPU attribute type")) 0 attrs in
     let buffer_layout = [%mel.obj { arrayStride = array_stride; stepMode = "vertex"; attributes = Array.of_list attributes }] in
     let vertex = vertex_state ~module_:vertex_module ~entryPoint:"main" ~buffers:[|buffer_layout|] in
-    let color_target = [%mel.obj { format = "rgba8unorm" }] in
+    let color_target = [%mel.obj { format = target_format }] in
     let fragment = fragment_state ~module_:fragment_module ~entryPoint:"main" ~targets:[|color_target|] in
     let primitive = [%mel.obj { topology = "triangle-list" }] in
     let depth_stencil = [%mel.obj { format = "depth24plus"; depthWriteEnabled = true; depthCompare = "less" }] in
@@ -263,9 +271,44 @@ let make_uniform_bind_group device pipeline frame ~is_vertex texture_view sample
     let buffer = match !buffers with b :: _ -> Some b | [] -> None in
     Some (buffer, bind_group)
 
-let render_frame (frame : frame) =
+type render_target =
+  { view : texture_view
+  ; texture : gpu_texture option
+  ; format : string
+  }
+
+let render_target device (frame : frame) canvas =
+  match canvas with
+  | None ->
+    let texture =
+      create_texture device
+        [%mel.obj
+          { size = [| frame.width; frame.height |]
+          ; format = "rgba8unorm"
+          ; usage = texture_usage_render_attachment lor texture_usage_copy_src
+          }]
+    in
+    { view = create_view texture (); texture = Some texture; format = "rgba8unorm" }
+  | Some canvas ->
+    let gpu =
+      match Js.Nullable.toOption (get_gpu (get_navigator Webapi.Dom.window)) with
+      | Some gpu -> gpu
+      | None -> failwith "WebGPU is unavailable in this browser"
+    in
+    let format = preferred_canvas_format gpu () in
+    let context =
+      match Js.Nullable.toOption (get_webgpu_context canvas "webgpu") with
+      | Some context -> context
+      | None -> failwith "Unable to acquire WebGPU context for the preview canvas"
+    in
+    configure_canvas_context context [%mel.obj { device; format; alphaMode = "opaque" }];
+    let texture = get_current_texture context () in
+    { view = create_view texture (); texture = None; format }
+
+let render_frame_internal (frame : frame) canvas =
   let* device = get_device () in
-  let* pipeline = create_pipeline device frame in
+  let target = render_target device frame canvas in
+  let* pipeline = create_pipeline device frame ~target_format:target.format in
   let vertex_size = Js.Typed_array.Float32Array.byteLength frame.vertex_data in
   let vertex_buffer = create_buffer device [%mel.obj { size = vertex_size; usage = buffer_usage_vertex lor buffer_usage_copy_dst }] in
   write_buffer (get_queue device) vertex_buffer 0 frame.vertex_data;
@@ -289,15 +332,24 @@ let render_frame (frame : frame) =
   let sampler = create_sampler device [%mel.obj { magFilter = "nearest"; minFilter = "nearest" }] in
   let vertex_uniforms = make_uniform_bind_group device pipeline frame ~is_vertex:true sampled_view sampler in
   let fragment_uniforms = make_uniform_bind_group device pipeline frame ~is_vertex:false sampled_view sampler in
-  let color_texture = create_texture device [%mel.obj { size = [|frame.width; frame.height|]; format = "rgba8unorm"; usage = texture_usage_render_attachment lor texture_usage_copy_src }] in
   let depth_texture = create_texture device [%mel.obj { size = [|frame.width; frame.height|]; format = "depth24plus"; usage = texture_usage_render_attachment }] in
-  let bytes_per_row = align_to (frame.width * 4) 256 in
-  let readback = create_buffer device [%mel.obj { size = bytes_per_row * frame.height; usage = buffer_usage_copy_dst lor buffer_usage_map_read }] in
+  let readback =
+    match target.texture with
+    | None -> None
+    | Some _ ->
+      let bytes_per_row = align_to (frame.width * 4) 256 in
+      Some
+        ( bytes_per_row
+        , create_buffer device
+            [%mel.obj
+              { size = bytes_per_row * frame.height
+              ; usage = buffer_usage_copy_dst lor buffer_usage_map_read
+              }] )
+  in
   let encoder = create_command_encoder device () in
-  let color_view = create_view color_texture () in
   let depth_view = create_view depth_texture () in
   let clear_value = [%mel.obj { r = 0.05; g = 0.05; b = 0.08; a = 1.0 }] in
-  let color_attachment = [%mel.obj { view = color_view; clearValue = clear_value; loadOp = "clear"; storeOp = "store" }] in
+  let color_attachment = [%mel.obj { view = target.view; clearValue = clear_value; loadOp = "clear"; storeOp = "store" }] in
   let depth_attachment = [%mel.obj { view = depth_view; depthClearValue = 1.0; depthLoadOp = "clear"; depthStoreOp = "store" }] in
   let pass_descriptor = [%mel.obj { colorAttachments = [|color_attachment|]; depthStencilAttachment = depth_attachment }] in
   let pass = begin_render_pass encoder pass_descriptor in
@@ -309,21 +361,39 @@ let render_frame (frame : frame) =
   let vertex_count = vertex_size / stride_bytes in
   draw pass vertex_count ();
   end_pass pass ();
-  let texture_source = [%mel.obj { texture = color_texture }] in
-  let buffer_destination = [%mel.obj { buffer = readback; bytesPerRow = bytes_per_row; rowsPerImage = frame.height }] in
-  let copy_size = [%mel.obj { width = frame.width; height = frame.height; depthOrArrayLayers = 1 }] in
-  copy_texture_to_buffer encoder texture_source buffer_destination copy_size;
+  (match target.texture, readback with
+   | Some texture, Some (bytes_per_row, readback) ->
+     let texture_source = [%mel.obj { texture }] in
+     let buffer_destination =
+       [%mel.obj { buffer = readback; bytesPerRow = bytes_per_row; rowsPerImage = frame.height }]
+     in
+     let copy_size =
+       [%mel.obj { width = frame.width; height = frame.height; depthOrArrayLayers = 1 }]
+     in
+     copy_texture_to_buffer encoder texture_source buffer_destination copy_size
+   | _ -> ());
   submit (get_queue device) [|finish encoder ()|];
-  let* () = map_async readback map_mode_read () in
-  let pixels = Js.Typed_array.Uint8Array.fromBuffer (get_mapped_range readback ()) () in
-  let offset = ((frame.height / 2) * bytes_per_row) + ((frame.width / 2) * 4) in
-  let rgba = Array.init 4 (fun i -> Js.Typed_array.Uint8Array.unsafe_get pixels (offset + i)) in
-  unmap readback ();
-  destroy_buffer vertex_buffer ();
-  Option.iter (fun (buffer, _) -> Option.iter (fun b -> destroy_buffer b ()) buffer) vertex_uniforms;
-  Option.iter (fun (buffer, _) -> Option.iter (fun b -> destroy_buffer b ()) buffer) fragment_uniforms;
-  destroy_texture color_texture ();
-  destroy_texture depth_texture ();
-  destroy_texture sampled_texture ();
-  destroy_buffer readback ();
-  Js.Promise.resolve (String.concat "," (Array.to_list (Array.map string_of_int rgba)))
+  let cleanup () =
+    destroy_buffer vertex_buffer ();
+    Option.iter (fun (buffer, _) -> Option.iter (fun b -> destroy_buffer b ()) buffer) vertex_uniforms;
+    Option.iter (fun (buffer, _) -> Option.iter (fun b -> destroy_buffer b ()) buffer) fragment_uniforms;
+    Option.iter (fun texture -> destroy_texture texture ()) target.texture;
+    destroy_texture depth_texture ();
+    destroy_texture sampled_texture ();
+    Option.iter (fun (_, buffer) -> destroy_buffer buffer ()) readback
+  in
+  match readback with
+  | None ->
+    cleanup ();
+    Js.Promise.resolve ""
+  | Some (bytes_per_row, readback) ->
+    let* () = map_async readback map_mode_read () in
+    let pixels = Js.Typed_array.Uint8Array.fromBuffer (get_mapped_range readback ()) () in
+    let offset = ((frame.height / 2) * bytes_per_row) + ((frame.width / 2) * 4) in
+    let rgba = Array.init 4 (fun i -> Js.Typed_array.Uint8Array.unsafe_get pixels (offset + i)) in
+    unmap readback ();
+    cleanup ();
+    Js.Promise.resolve (String.concat "," (Array.to_list (Array.map string_of_int rgba)))
+
+let render_frame (frame : frame) = render_frame_internal frame None
+let render_canvas (frame : frame) canvas = render_frame_internal frame (Some canvas)
