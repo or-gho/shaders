@@ -380,6 +380,8 @@ let rec type_expr
      | None ->
        (match fn_for_call loc name arg_tys with
         | Some "E.frag_coord" ->
+          if kind = `Vertex
+          then raise_err loc "shader: frag_coord() is only valid in a fragment shader";
           if in_helper
           then
             raise_err
@@ -387,7 +389,10 @@ let rec type_expr
               "shader: frag_coord() cannot be used inside a helper function; pass it as \
                a parameter";
           Vec4, e_apply (e_fun "E.frag_coord") [ Ast_builder.Default.eunit ~loc ]
-        | Some fn -> result_ty_of_fn fn, e_apply (e_fun fn) arg_exprs
+        | Some fn ->
+          if kind = `Vertex && List.mem fn [ "E.dpdx_f"; "E.dpdy_f"; "E.fwidth_f" ]
+          then raise_err loc "shader: %s is only valid in a fragment shader" name;
+          result_ty_of_fn fn, e_apply (e_fun fn) arg_exprs
         | None ->
           raise_err loc "shader: unsupported call %s/%d" name (List.length arg_tys)))
   | EIndex (loc, arr, idx) ->

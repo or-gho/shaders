@@ -418,9 +418,8 @@ module S = struct
   let counter = Atomic.make 0
   let fresh () = Printf.sprintf "_l%d" (Atomic.fetch_and_add counter 1 + 1)
 
-  (* Reset per shader body so emitted [_lN] names are deterministic and
-     independent of how many locals earlier shaders generated. *)
-  let reset () = Atomic.set counter 0
+  (* The counter is monotonic: names are never rewound, so blocks built
+     before a [body] call and concurrent builds cannot collide. *)
 
   (* Array-typed initializers must be array constructors — whole-array
      copies are not expressible in GLSL/WGSL. *)
@@ -512,6 +511,8 @@ module Fn = struct
     then
       invalid_arg
         (Printf.sprintf "Fn.%s: arrays are only supported for local variables" what)
+    else if Types.is_sampler ty
+    then invalid_arg "sampler types are not supported in helper function signatures"
   ;;
 
   let decl name params ret body =
@@ -732,11 +733,7 @@ module Vertex = struct
   ;;
 
   let varying name ty builder = Shader.with_varying name ty builder
-
-  let body builder main =
-    S.reset ();
-    Shader.vertex_body builder (fun pos -> main pos)
-  ;;
+  let body builder main = Shader.vertex_body builder (fun pos -> main pos)
 
   module Build = struct
     type 'a t = 'a BuildM.t
@@ -767,7 +764,6 @@ module Vertex = struct
     ;;
 
     let body prog main =
-      S.reset ();
       let env, decls = prog [] in
       let attrs, unifs, varys, _ = BuildM.partition (List.rev decls) in
       let glpos : vec4 Stmt.ref_ = Types.Vec4, "gl_Position" in
@@ -798,11 +794,7 @@ module Fragment = struct
   ;;
 
   let output = Shader.with_output
-
-  let body builder main =
-    S.reset ();
-    Shader.fragment_body builder main
-  ;;
+  let body builder main = Shader.fragment_body builder main
 
   module Build = struct
     type 'a t = 'a BuildM.t
@@ -827,7 +819,6 @@ module Fragment = struct
     ;;
 
     let body prog main =
-      S.reset ();
       let env, decls = prog [] in
       let _, unifs, varys, outs = BuildM.partition (List.rev decls) in
       ( env

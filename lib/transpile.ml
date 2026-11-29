@@ -105,17 +105,7 @@ module Layout = struct
     ; ul_infos : uniform_info list
     }
 
-  let is_sampler (Any t) =
-    match t with
-    | Types.Sampler2D
-    | Types.Sampler3D
-    | Types.SamplerCube
-    | Types.Sampler2DArray
-    | Types.Sampler2DShadow
-    | Types.ISampler2D
-    | Types.USampler2D -> true
-    | _ -> false
-  ;;
+  let is_sampler (Any t) = Types.is_sampler t
 
   let sampler_kind (Any t) =
     match t with
@@ -193,320 +183,415 @@ module Layout = struct
 end
 
 (* ================================================================== *)
+(* Deterministic local-name normalization                              *)
+(* ================================================================== *)
+
+(* Local names minted by the eDSL allocator are globally unique — the
+   counter never rewinds, so prebuilt [S.*] blocks and concurrent builds
+   cannot collide — but their numbering depends on build history.  At
+   emission time we therefore renumber every [Stmt.Let] binder in
+   deterministic traversal order to [_l1], [_l2], ... and resolve all
+   references through the same map, so emitted sources are reproducible
+   per shader.  [recurse_fns] controls whether [Fn_def] bodies are
+   included: renaming wants them (their locals are emitted too), while
+   the uniqueness check wants each function scope checked separately. *)
+let rec let_names_of_stmts : type s. bool -> s Stmt.stmt list -> string list =
+  fun recurse_fns ss -> List.concat_map (let_names_of_stmt recurse_fns) ss
+
+and let_names_of_stmt : type s. bool -> s Stmt.stmt -> string list =
+  fun recurse_fns s ->
+  match s with
+  | Stmt.Let (_, name, _) -> [ name ]
+  | Stmt.If (_, thn, els) ->
+    let_names_of_stmts recurse_fns thn @ let_names_of_stmts recurse_fns els
+  | Stmt.For (_, _, _, body)
+  | Stmt.While (_, body)
+  | Stmt.DoWhile (body, _)
+  | Stmt.Block body -> let_names_of_stmts recurse_fns body
+  | Stmt.Switch (_, cases, dflt) ->
+    List.concat_map (fun (_, b) -> let_names_of_stmts recurse_fns b) cases
+    @
+      (match dflt with
+      | None -> []
+      | Some b -> let_names_of_stmts recurse_fns b)
+  | Stmt.Fn_def d ->
+    if recurse_fns then let_names_of_stmts recurse_fns d.Stmt.fd_body else []
+  | _ -> []
+;;
+
+let rec local_names_of_stmts : type s. s Stmt.stmt list -> string list =
+  fun ss -> List.concat_map local_names_of_stmt ss
+
+and local_names_of_stmt : type s. s Stmt.stmt -> string list =
+  fun s ->
+  match s with
+  | Stmt.Let (_, name, _) -> [ name ]
+  | Stmt.If (_, thn, els) -> local_names_of_stmts thn @ local_names_of_stmts els
+  | Stmt.For ((_, name), _, _, body) -> name :: local_names_of_stmts body
+  | Stmt.While (_, body) | Stmt.DoWhile (body, _) | Stmt.Block body ->
+    local_names_of_stmts body
+  | Stmt.Switch (_, cases, dflt) ->
+    List.concat_map (fun (_, b) -> local_names_of_stmts b) cases
+    @
+      (match dflt with
+      | None -> []
+      | Some b -> local_names_of_stmts b)
+  | Stmt.Fn_def d -> local_names_of_stmts d.Stmt.fd_body
+  | _ -> []
+;;
+
+(* Map every distinct [Stmt.Let] name in [body] (including helper
+   function bodies) to a sequential [_lN] name.  Returns the identity
+   function for names outside the map (interface variables, [_fN]
+   for-loop variables, function names), which cannot collide with
+   [_lN] generated names. *)
+let local_renames (body : 'a Stmt.stmt list) : string -> string =
+  let tbl = Hashtbl.create 32 in
+  List.iteri
+    (fun i name -> Hashtbl.replace tbl name (Printf.sprintf "_l%d" (i + 1)))
+    (let_names_of_stmts true body);
+  fun name ->
+    match Hashtbl.find_opt tbl name with
+    | Some renamed -> renamed
+    | None -> name
+;;
+
+let find_duplicate names =
+  let rec scan = function
+    | a :: (b :: _ as t) -> if a = b then Some a else scan t
+    | _ -> None
+  in
+  scan (List.sort compare names)
+;;
+
+module String_set = Set.Make (String)
+
+(* ================================================================== *)
 (* GLSL backend                                                        *)
 (* ================================================================== *)
 
 module Glsl = struct
-  let rec expr : type a. ?min_prec:int -> a Expr.t -> string =
-    fun ?(min_prec = p_low) e ->
-    let go : type b. int -> b Expr.t -> string = fun p x -> expr ~min_prec:p x in
-    match e with
-    | Expr.Float_const f -> float_lit f
-    | Expr.Int_const i -> string_of_int i
-    | Expr.UInt_const i -> string_of_int i ^ "u"
-    | Expr.Bool_const b -> if b then "true" else "false"
-    | Expr.Var (_, name) -> name
-    | Expr.Frag_coord -> "gl_FragCoord"
-    | Expr.Dpdx_f a -> "dFdx(" ^ go p_low a ^ ")"
-    | Expr.Dpdy_f a -> "dFdy(" ^ go p_low a ^ ")"
-    | Expr.Fwidth_f a -> "fwidth(" ^ go p_low a ^ ")"
-    | Expr.Fadd (a, b) ->
-      paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
-    | Expr.Fsub (a, b) ->
-      paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
-    | Expr.Fmul (a, b) ->
-      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
-    | Expr.Fdiv (a, b) ->
-      paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
-    | Expr.Fneg a ->
-      paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
-    | Expr.Iadd (a, b) -> paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go p_add b)
-    | Expr.Isub (a, b) ->
-      paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
-    | Expr.Imul (a, b) ->
-      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
-    | Expr.Idiv (a, b) ->
-      paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
-    | Expr.Ineg a ->
-      paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
-    | Expr.Flt (a, b) ->
-      paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " < " ^ go (p_rel + 1) b)
-    | Expr.Fle (a, b) ->
-      paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " <= " ^ go (p_rel + 1) b)
-    | Expr.Fgt (a, b) ->
-      paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " > " ^ go (p_rel + 1) b)
-    | Expr.Fge (a, b) ->
-      paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " >= " ^ go (p_rel + 1) b)
-    | Expr.Feq_f (a, b) ->
-      paren ~prec:p_eq ~min_prec (go (p_eq + 1) a ^ " == " ^ go (p_eq + 1) b)
-    | Expr.Fne_f (a, b) ->
-      paren ~prec:p_eq ~min_prec (go (p_eq + 1) a ^ " != " ^ go (p_eq + 1) b)
-    | Expr.Ilt (a, b) ->
-      paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " < " ^ go (p_rel + 1) b)
-    | Expr.Ile (a, b) ->
-      paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " <= " ^ go (p_rel + 1) b)
-    | Expr.Igt (a, b) ->
-      paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " > " ^ go (p_rel + 1) b)
-    | Expr.Ige (a, b) ->
-      paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " >= " ^ go (p_rel + 1) b)
-    | Expr.Ieq (a, b) ->
-      paren ~prec:p_eq ~min_prec (go (p_eq + 1) a ^ " == " ^ go (p_eq + 1) b)
-    | Expr.Ine (a, b) ->
-      paren ~prec:p_eq ~min_prec (go (p_eq + 1) a ^ " != " ^ go (p_eq + 1) b)
-    | Expr.And (a, b) ->
-      paren ~prec:p_and ~min_prec (go (p_and + 1) a ^ " && " ^ go (p_and + 1) b)
-    | Expr.Or (a, b) ->
-      paren ~prec:p_or ~min_prec (go (p_or + 1) a ^ " || " ^ go (p_or + 1) b)
-    | Expr.Not a -> paren ~prec:p_unary ~min_prec ("!" ^ go (p_unary + 1) a)
-    | Expr.Vec2_of_f a -> "vec2(" ^ go p_low a ^ ")"
-    | Expr.Vec2_of_ff (a, b) -> "vec2(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
-    | Expr.Vec3_of_f a -> "vec3(" ^ go p_low a ^ ")"
-    | Expr.Vec3_of_fff (a, b, c) ->
-      "vec3(" ^ go p_low a ^ ", " ^ go p_low b ^ ", " ^ go p_low c ^ ")"
-    | Expr.Vec3_of_v2_f (v, f) -> "vec3(" ^ go p_low v ^ ", " ^ go p_low f ^ ")"
-    | Expr.Vec4_of_f a -> "vec4(" ^ go p_low a ^ ")"
-    | Expr.Vec4_of_ffff (a, b, c, d) ->
-      "vec4("
-      ^ go p_low a
-      ^ ", "
-      ^ go p_low b
-      ^ ", "
-      ^ go p_low c
-      ^ ", "
-      ^ go p_low d
-      ^ ")"
-    | Expr.Vec4_of_v3_f (v, f) -> "vec4(" ^ go p_low v ^ ", " ^ go p_low f ^ ")"
-    | Expr.Vec4_of_v2_ff (v, f, g) ->
-      "vec4(" ^ go p_low v ^ ", " ^ go p_low f ^ ", " ^ go p_low g ^ ")"
-    | Expr.V2add (a, b) ->
-      paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
-    | Expr.V2sub (a, b) ->
-      paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
-    | Expr.V2mul (a, b) ->
-      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
-    | Expr.V2div (a, b) ->
-      paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
-    | Expr.V2scale (s, v) ->
-      paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
-    | Expr.V2neg a ->
-      paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
-    | Expr.V3add (a, b) ->
-      paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
-    | Expr.V3sub (a, b) ->
-      paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
-    | Expr.V3mul (a, b) ->
-      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
-    | Expr.V3div (a, b) ->
-      paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
-    | Expr.V3scale (s, v) ->
-      paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
-    | Expr.V3neg a ->
-      paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
-    | Expr.V4add (a, b) ->
-      paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
-    | Expr.V4sub (a, b) ->
-      paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
-    | Expr.V4mul (a, b) ->
-      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
-    | Expr.V4div (a, b) ->
-      paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
-    | Expr.V4scale (s, v) ->
-      paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
-    | Expr.V4neg a ->
-      paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
-    | Expr.V2min (a, b) -> "min(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
-    | Expr.V2max (a, b) -> "max(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
-    | Expr.V2clamp (a, lo, hi) ->
-      "clamp(" ^ go p_low a ^ ", " ^ go p_low lo ^ ", " ^ go p_low hi ^ ")"
-    | Expr.V2mix (a, b, t) ->
-      "mix(" ^ go p_low a ^ ", " ^ go p_low b ^ ", " ^ go p_low t ^ ")"
-    | Expr.V3min (a, b) -> "min(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
-    | Expr.V3max (a, b) -> "max(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
-    | Expr.V3clamp (a, lo, hi) ->
-      "clamp(" ^ go p_low a ^ ", " ^ go p_low lo ^ ", " ^ go p_low hi ^ ")"
-    | Expr.V3mix (a, b, t) ->
-      "mix(" ^ go p_low a ^ ", " ^ go p_low b ^ ", " ^ go p_low t ^ ")"
-    | Expr.V4min (a, b) -> "min(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
-    | Expr.V4max (a, b) -> "max(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
-    | Expr.V4clamp (a, lo, hi) ->
-      "clamp(" ^ go p_low a ^ ", " ^ go p_low lo ^ ", " ^ go p_low hi ^ ")"
-    | Expr.V4mix (a, b, t) ->
-      "mix(" ^ go p_low a ^ ", " ^ go p_low b ^ ", " ^ go p_low t ^ ")"
-    | Expr.V2x v -> go p_post v ^ ".x"
-    | Expr.V2y v -> go p_post v ^ ".y"
-    | Expr.V3x v -> go p_post v ^ ".x"
-    | Expr.V3y v -> go p_post v ^ ".y"
-    | Expr.V3z v -> go p_post v ^ ".z"
-    | Expr.V3xy v -> go p_post v ^ ".xy"
-    | Expr.V4x v -> go p_post v ^ ".x"
-    | Expr.V4y v -> go p_post v ^ ".y"
-    | Expr.V4z v -> go p_post v ^ ".z"
-    | Expr.V4w v -> go p_post v ^ ".w"
-    | Expr.V4xyz v -> go p_post v ^ ".xyz"
-    | Expr.V4xy v -> go p_post v ^ ".xy"
-    | Expr.Dot_v2 (a, b) -> "dot(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
-    | Expr.Dot_v3 (a, b) -> "dot(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
-    | Expr.Dot_v4 (a, b) -> "dot(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
-    | Expr.Cross_v3 (a, b) -> "cross(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
-    | Expr.Length_v2 v -> "length(" ^ go p_low v ^ ")"
-    | Expr.Length_v3 v -> "length(" ^ go p_low v ^ ")"
-    | Expr.Length_v4 v -> "length(" ^ go p_low v ^ ")"
-    | Expr.Distance_v3 (a, b) -> "distance(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
-    | Expr.Normalize_v2 v -> "normalize(" ^ go p_low v ^ ")"
-    | Expr.Normalize_v3 v -> "normalize(" ^ go p_low v ^ ")"
-    | Expr.Normalize_v4 v -> "normalize(" ^ go p_low v ^ ")"
-    | Expr.Reflect_v3 (i, n) -> "reflect(" ^ go p_low i ^ ", " ^ go p_low n ^ ")"
-    | Expr.Refract_v3 (i, n, e) ->
-      "refract(" ^ go p_low i ^ ", " ^ go p_low n ^ ", " ^ go p_low e ^ ")"
-    | Expr.Mat2_mul_vec2 (m, v) ->
-      paren ~prec:p_mul ~min_prec (go p_mul m ^ " * " ^ go (p_mul + 1) v)
-    | Expr.Mat3_mul_vec3 (m, v) ->
-      paren ~prec:p_mul ~min_prec (go p_mul m ^ " * " ^ go (p_mul + 1) v)
-    | Expr.Mat4_mul_vec4 (m, v) ->
-      paren ~prec:p_mul ~min_prec (go p_mul m ^ " * " ^ go (p_mul + 1) v)
-    | Expr.Mat2_mul_mat2 (a, b) ->
-      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
-    | Expr.Mat3_mul_mat3 (a, b) ->
-      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
-    | Expr.Mat4_mul_mat4 (a, b) ->
-      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
-    | Expr.Transpose_m2 m -> "transpose(" ^ go p_low m ^ ")"
-    | Expr.Transpose_m3 m -> "transpose(" ^ go p_low m ^ ")"
-    | Expr.Transpose_m4 m -> "transpose(" ^ go p_low m ^ ")"
-    | Expr.Inverse_m4 m -> "inverse(" ^ go p_low m ^ ")"
-    | Expr.Determinant_m4 m -> "determinant(" ^ go p_low m ^ ")"
-    | Expr.Abs_f a -> "abs(" ^ go p_low a ^ ")"
-    | Expr.Sign_f a -> "sign(" ^ go p_low a ^ ")"
-    | Expr.Floor a -> "floor(" ^ go p_low a ^ ")"
-    | Expr.Ceil a -> "ceil(" ^ go p_low a ^ ")"
-    | Expr.Fract a -> "fract(" ^ go p_low a ^ ")"
-    | Expr.Sqrt a -> "sqrt(" ^ go p_low a ^ ")"
-    | Expr.InverseSqrt a -> "inversesqrt(" ^ go p_low a ^ ")"
-    | Expr.Pow (a, b) -> "pow(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
-    | Expr.Exp a -> "exp(" ^ go p_low a ^ ")"
-    | Expr.Log a -> "log(" ^ go p_low a ^ ")"
-    | Expr.Sin a -> "sin(" ^ go p_low a ^ ")"
-    | Expr.Cos a -> "cos(" ^ go p_low a ^ ")"
-    | Expr.Tan a -> "tan(" ^ go p_low a ^ ")"
-    | Expr.Asin a -> "asin(" ^ go p_low a ^ ")"
-    | Expr.Acos a -> "acos(" ^ go p_low a ^ ")"
-    | Expr.Atan a -> "atan(" ^ go p_low a ^ ")"
-    | Expr.Atan2 (y, x) -> "atan(" ^ go p_low y ^ ", " ^ go p_low x ^ ")"
-    | Expr.Min_f (a, b) -> "min(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
-    | Expr.Max_f (a, b) -> "max(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
-    | Expr.Clamp_f (x, lo, hi) ->
-      "clamp(" ^ go p_low x ^ ", " ^ go p_low lo ^ ", " ^ go p_low hi ^ ")"
-    | Expr.Mix_f (a, b, t) ->
-      "mix(" ^ go p_low a ^ ", " ^ go p_low b ^ ", " ^ go p_low t ^ ")"
-    | Expr.Step_f (e, x) -> "step(" ^ go p_low e ^ ", " ^ go p_low x ^ ")"
-    | Expr.Smoothstep_f (e0, e1, x) ->
-      "smoothstep(" ^ go p_low e0 ^ ", " ^ go p_low e1 ^ ", " ^ go p_low x ^ ")"
-    | Expr.Float_of_int i -> "float(" ^ go p_low i ^ ")"
-    | Expr.Int_of_float f -> "int(" ^ go p_low f ^ ")"
-    | Expr.UInt_of_int i -> "uint(" ^ go p_low i ^ ")"
-    | Expr.Int_of_uint u -> "int(" ^ go p_low u ^ ")"
-    | Expr.Texture2D (s, uv) -> "texture(" ^ go p_low s ^ ", " ^ go p_low uv ^ ")"
-    | Expr.Texture2D_lod (s, uv, l) ->
-      "textureLod(" ^ go p_low s ^ ", " ^ go p_low uv ^ ", " ^ go p_low l ^ ")"
-    | Expr.Texture2DShadow (s, uv) -> "texture(" ^ go p_low s ^ ", " ^ go p_low uv ^ ")"
-    | Expr.TextureCube (s, d) -> "texture(" ^ go p_low s ^ ", " ^ go p_low d ^ ")"
-    | Expr.TexelFetch2D (s, c, l) ->
-      "texelFetch(" ^ go p_low s ^ ", " ^ go p_low c ^ ", " ^ go p_low l ^ ")"
-    | Expr.Arr_make (d, es) ->
-      Types.glsl_name d
-      ^ "("
-      ^ String.concat ", " (List.map (fun e -> go p_low e) es)
-      ^ ")"
-    | Expr.Arr_get (_, a, i) -> go p_low a ^ "[" ^ go p_low i ^ "]"
-    | Expr.Call (_, name, args) ->
-      fn_name name ^ "(" ^ packed_args (fun e -> go p_low e) args ^ ")"
-  ;;
-
-  let rec stmt : type a. indent:int -> a Stmt.stmt -> string =
-    fun ~indent s ->
-    let p1 = pad indent
-    and p2 = pad (indent + 2) in
-    let seq n ss = String.concat "" (List.map (stmt ~indent:n) ss) in
-    match s with
-    | Stmt.Assign ((_, name), e) -> p1 ^ name ^ " = " ^ expr e ^ ";\n"
-    | Stmt.Assign_index ((_, name), i, e) ->
-      p1 ^ name ^ "[" ^ expr i ^ "] = " ^ expr e ^ ";\n"
-    | Stmt.Let (typ, name, e) ->
-      (match typ with
-       | Types.Array (n, elem) ->
-         p1
-         ^ Types.glsl_name elem
-         ^ " "
-         ^ name
-         ^ "["
-         ^ string_of_int n
-         ^ "] = "
-         ^ expr e
-         ^ ";\n"
-       | _ -> p1 ^ Types.glsl_name typ ^ " " ^ name ^ " = " ^ expr e ^ ";\n")
-    | Stmt.Expr_stmt e -> p1 ^ expr e ^ ";\n"
-    | Stmt.If (c, thn, els) ->
-      if els = []
-      then p1 ^ "if (" ^ expr c ^ ") {\n" ^ seq (indent + 2) thn ^ p1 ^ "}\n"
-      else
+  (* [make_stmt] closes the recursive emitters over [renames], which
+     maps provisional [_lN] allocator names to deterministic per-shader
+     names, so the emitter bodies need no extra parameter. *)
+  let make_stmt renames =
+    let rec expr : type a. ?min_prec:int -> a Expr.t -> string =
+      fun ?(min_prec = p_low) e ->
+      let go : type b. int -> b Expr.t -> string = fun p x -> expr ~min_prec:p x in
+      match e with
+      | Expr.Float_const f -> float_lit f
+      | Expr.Int_const i -> string_of_int i
+      | Expr.UInt_const i -> string_of_int i ^ "u"
+      | Expr.Bool_const b -> if b then "true" else "false"
+      | Expr.Var (_, name) -> renames name
+      | Expr.Frag_coord -> "gl_FragCoord"
+      | Expr.Dpdx_f a -> "dFdx(" ^ go p_low a ^ ")"
+      | Expr.Dpdy_f a -> "dFdy(" ^ go p_low a ^ ")"
+      | Expr.Fwidth_f a -> "fwidth(" ^ go p_low a ^ ")"
+      | Expr.Fadd (a, b) ->
+        paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
+      | Expr.Fsub (a, b) ->
+        paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
+      | Expr.Fmul (a, b) ->
+        paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+      | Expr.Fdiv (a, b) ->
+        paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
+      | Expr.Fneg a ->
+        paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
+      | Expr.Iadd (a, b) -> paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go p_add b)
+      | Expr.Isub (a, b) ->
+        paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
+      | Expr.Imul (a, b) ->
+        paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+      | Expr.Idiv (a, b) ->
+        paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
+      | Expr.Ineg a ->
+        paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
+      | Expr.Flt (a, b) ->
+        paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " < " ^ go (p_rel + 1) b)
+      | Expr.Fle (a, b) ->
+        paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " <= " ^ go (p_rel + 1) b)
+      | Expr.Fgt (a, b) ->
+        paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " > " ^ go (p_rel + 1) b)
+      | Expr.Fge (a, b) ->
+        paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " >= " ^ go (p_rel + 1) b)
+      | Expr.Feq_f (a, b) ->
+        paren ~prec:p_eq ~min_prec (go (p_eq + 1) a ^ " == " ^ go (p_eq + 1) b)
+      | Expr.Fne_f (a, b) ->
+        paren ~prec:p_eq ~min_prec (go (p_eq + 1) a ^ " != " ^ go (p_eq + 1) b)
+      | Expr.Ilt (a, b) ->
+        paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " < " ^ go (p_rel + 1) b)
+      | Expr.Ile (a, b) ->
+        paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " <= " ^ go (p_rel + 1) b)
+      | Expr.Igt (a, b) ->
+        paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " > " ^ go (p_rel + 1) b)
+      | Expr.Ige (a, b) ->
+        paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " >= " ^ go (p_rel + 1) b)
+      | Expr.Ieq (a, b) ->
+        paren ~prec:p_eq ~min_prec (go (p_eq + 1) a ^ " == " ^ go (p_eq + 1) b)
+      | Expr.Ine (a, b) ->
+        paren ~prec:p_eq ~min_prec (go (p_eq + 1) a ^ " != " ^ go (p_eq + 1) b)
+      | Expr.And (a, b) ->
+        paren ~prec:p_and ~min_prec (go (p_and + 1) a ^ " && " ^ go (p_and + 1) b)
+      | Expr.Or (a, b) ->
+        paren ~prec:p_or ~min_prec (go (p_or + 1) a ^ " || " ^ go (p_or + 1) b)
+      | Expr.Not a -> paren ~prec:p_unary ~min_prec ("!" ^ go (p_unary + 1) a)
+      | Expr.Vec2_of_f a -> "vec2(" ^ go p_low a ^ ")"
+      | Expr.Vec2_of_ff (a, b) -> "vec2(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+      | Expr.Vec3_of_f a -> "vec3(" ^ go p_low a ^ ")"
+      | Expr.Vec3_of_fff (a, b, c) ->
+        "vec3(" ^ go p_low a ^ ", " ^ go p_low b ^ ", " ^ go p_low c ^ ")"
+      | Expr.Vec3_of_v2_f (v, f) -> "vec3(" ^ go p_low v ^ ", " ^ go p_low f ^ ")"
+      | Expr.Vec4_of_f a -> "vec4(" ^ go p_low a ^ ")"
+      | Expr.Vec4_of_ffff (a, b, c, d) ->
+        "vec4("
+        ^ go p_low a
+        ^ ", "
+        ^ go p_low b
+        ^ ", "
+        ^ go p_low c
+        ^ ", "
+        ^ go p_low d
+        ^ ")"
+      | Expr.Vec4_of_v3_f (v, f) -> "vec4(" ^ go p_low v ^ ", " ^ go p_low f ^ ")"
+      | Expr.Vec4_of_v2_ff (v, f, g) ->
+        "vec4(" ^ go p_low v ^ ", " ^ go p_low f ^ ", " ^ go p_low g ^ ")"
+      | Expr.V2add (a, b) ->
+        paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
+      | Expr.V2sub (a, b) ->
+        paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
+      | Expr.V2mul (a, b) ->
+        paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+      | Expr.V2div (a, b) ->
+        paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
+      | Expr.V2scale (s, v) ->
+        paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
+      | Expr.V2neg a ->
+        paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
+      | Expr.V3add (a, b) ->
+        paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
+      | Expr.V3sub (a, b) ->
+        paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
+      | Expr.V3mul (a, b) ->
+        paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+      | Expr.V3div (a, b) ->
+        paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
+      | Expr.V3scale (s, v) ->
+        paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
+      | Expr.V3neg a ->
+        paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
+      | Expr.V4add (a, b) ->
+        paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
+      | Expr.V4sub (a, b) ->
+        paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
+      | Expr.V4mul (a, b) ->
+        paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+      | Expr.V4div (a, b) ->
+        paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
+      | Expr.V4scale (s, v) ->
+        paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
+      | Expr.V4neg a ->
+        paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
+      | Expr.V2min (a, b) -> "min(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+      | Expr.V2max (a, b) -> "max(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+      | Expr.V2clamp (a, lo, hi) ->
+        "clamp(" ^ go p_low a ^ ", " ^ go p_low lo ^ ", " ^ go p_low hi ^ ")"
+      | Expr.V2mix (a, b, t) ->
+        "mix(" ^ go p_low a ^ ", " ^ go p_low b ^ ", " ^ go p_low t ^ ")"
+      | Expr.V3min (a, b) -> "min(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+      | Expr.V3max (a, b) -> "max(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+      | Expr.V3clamp (a, lo, hi) ->
+        "clamp(" ^ go p_low a ^ ", " ^ go p_low lo ^ ", " ^ go p_low hi ^ ")"
+      | Expr.V3mix (a, b, t) ->
+        "mix(" ^ go p_low a ^ ", " ^ go p_low b ^ ", " ^ go p_low t ^ ")"
+      | Expr.V4min (a, b) -> "min(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+      | Expr.V4max (a, b) -> "max(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+      | Expr.V4clamp (a, lo, hi) ->
+        "clamp(" ^ go p_low a ^ ", " ^ go p_low lo ^ ", " ^ go p_low hi ^ ")"
+      | Expr.V4mix (a, b, t) ->
+        "mix(" ^ go p_low a ^ ", " ^ go p_low b ^ ", " ^ go p_low t ^ ")"
+      | Expr.V2x v -> go p_post v ^ ".x"
+      | Expr.V2y v -> go p_post v ^ ".y"
+      | Expr.V3x v -> go p_post v ^ ".x"
+      | Expr.V3y v -> go p_post v ^ ".y"
+      | Expr.V3z v -> go p_post v ^ ".z"
+      | Expr.V3xy v -> go p_post v ^ ".xy"
+      | Expr.V4x v -> go p_post v ^ ".x"
+      | Expr.V4y v -> go p_post v ^ ".y"
+      | Expr.V4z v -> go p_post v ^ ".z"
+      | Expr.V4w v -> go p_post v ^ ".w"
+      | Expr.V4xyz v -> go p_post v ^ ".xyz"
+      | Expr.V4xy v -> go p_post v ^ ".xy"
+      | Expr.Dot_v2 (a, b) -> "dot(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+      | Expr.Dot_v3 (a, b) -> "dot(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+      | Expr.Dot_v4 (a, b) -> "dot(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+      | Expr.Cross_v3 (a, b) -> "cross(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+      | Expr.Length_v2 v -> "length(" ^ go p_low v ^ ")"
+      | Expr.Length_v3 v -> "length(" ^ go p_low v ^ ")"
+      | Expr.Length_v4 v -> "length(" ^ go p_low v ^ ")"
+      | Expr.Distance_v3 (a, b) -> "distance(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+      | Expr.Normalize_v2 v -> "normalize(" ^ go p_low v ^ ")"
+      | Expr.Normalize_v3 v -> "normalize(" ^ go p_low v ^ ")"
+      | Expr.Normalize_v4 v -> "normalize(" ^ go p_low v ^ ")"
+      | Expr.Reflect_v3 (i, n) -> "reflect(" ^ go p_low i ^ ", " ^ go p_low n ^ ")"
+      | Expr.Refract_v3 (i, n, e) ->
+        "refract(" ^ go p_low i ^ ", " ^ go p_low n ^ ", " ^ go p_low e ^ ")"
+      | Expr.Mat2_mul_vec2 (m, v) ->
+        paren ~prec:p_mul ~min_prec (go p_mul m ^ " * " ^ go (p_mul + 1) v)
+      | Expr.Mat3_mul_vec3 (m, v) ->
+        paren ~prec:p_mul ~min_prec (go p_mul m ^ " * " ^ go (p_mul + 1) v)
+      | Expr.Mat4_mul_vec4 (m, v) ->
+        paren ~prec:p_mul ~min_prec (go p_mul m ^ " * " ^ go (p_mul + 1) v)
+      | Expr.Mat2_mul_mat2 (a, b) ->
+        paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+      | Expr.Mat3_mul_mat3 (a, b) ->
+        paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+      | Expr.Mat4_mul_mat4 (a, b) ->
+        paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+      | Expr.Transpose_m2 m -> "transpose(" ^ go p_low m ^ ")"
+      | Expr.Transpose_m3 m -> "transpose(" ^ go p_low m ^ ")"
+      | Expr.Transpose_m4 m -> "transpose(" ^ go p_low m ^ ")"
+      | Expr.Inverse_m4 m -> "inverse(" ^ go p_low m ^ ")"
+      | Expr.Determinant_m4 m -> "determinant(" ^ go p_low m ^ ")"
+      | Expr.Abs_f a -> "abs(" ^ go p_low a ^ ")"
+      | Expr.Sign_f a -> "sign(" ^ go p_low a ^ ")"
+      | Expr.Floor a -> "floor(" ^ go p_low a ^ ")"
+      | Expr.Ceil a -> "ceil(" ^ go p_low a ^ ")"
+      | Expr.Fract a -> "fract(" ^ go p_low a ^ ")"
+      | Expr.Sqrt a -> "sqrt(" ^ go p_low a ^ ")"
+      | Expr.InverseSqrt a -> "inversesqrt(" ^ go p_low a ^ ")"
+      | Expr.Pow (a, b) -> "pow(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+      | Expr.Exp a -> "exp(" ^ go p_low a ^ ")"
+      | Expr.Log a -> "log(" ^ go p_low a ^ ")"
+      | Expr.Sin a -> "sin(" ^ go p_low a ^ ")"
+      | Expr.Cos a -> "cos(" ^ go p_low a ^ ")"
+      | Expr.Tan a -> "tan(" ^ go p_low a ^ ")"
+      | Expr.Asin a -> "asin(" ^ go p_low a ^ ")"
+      | Expr.Acos a -> "acos(" ^ go p_low a ^ ")"
+      | Expr.Atan a -> "atan(" ^ go p_low a ^ ")"
+      | Expr.Atan2 (y, x) -> "atan(" ^ go p_low y ^ ", " ^ go p_low x ^ ")"
+      | Expr.Min_f (a, b) -> "min(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+      | Expr.Max_f (a, b) -> "max(" ^ go p_low a ^ ", " ^ go p_low b ^ ")"
+      | Expr.Clamp_f (x, lo, hi) ->
+        "clamp(" ^ go p_low x ^ ", " ^ go p_low lo ^ ", " ^ go p_low hi ^ ")"
+      | Expr.Mix_f (a, b, t) ->
+        "mix(" ^ go p_low a ^ ", " ^ go p_low b ^ ", " ^ go p_low t ^ ")"
+      | Expr.Step_f (e, x) -> "step(" ^ go p_low e ^ ", " ^ go p_low x ^ ")"
+      | Expr.Smoothstep_f (e0, e1, x) ->
+        "smoothstep(" ^ go p_low e0 ^ ", " ^ go p_low e1 ^ ", " ^ go p_low x ^ ")"
+      | Expr.Float_of_int i -> "float(" ^ go p_low i ^ ")"
+      | Expr.Int_of_float f -> "int(" ^ go p_low f ^ ")"
+      | Expr.UInt_of_int i -> "uint(" ^ go p_low i ^ ")"
+      | Expr.Int_of_uint u -> "int(" ^ go p_low u ^ ")"
+      | Expr.Texture2D (s, uv) -> "texture(" ^ go p_low s ^ ", " ^ go p_low uv ^ ")"
+      | Expr.Texture2D_lod (s, uv, l) ->
+        "textureLod(" ^ go p_low s ^ ", " ^ go p_low uv ^ ", " ^ go p_low l ^ ")"
+      | Expr.Texture2DShadow (s, uv) -> "texture(" ^ go p_low s ^ ", " ^ go p_low uv ^ ")"
+      | Expr.TextureCube (s, d) -> "texture(" ^ go p_low s ^ ", " ^ go p_low d ^ ")"
+      | Expr.TexelFetch2D (s, c, l) ->
+        "texelFetch(" ^ go p_low s ^ ", " ^ go p_low c ^ ", " ^ go p_low l ^ ")"
+      | Expr.Arr_make (d, es) ->
+        Types.glsl_name d
+        ^ "("
+        ^ String.concat ", " (List.map (fun e -> go p_low e) es)
+        ^ ")"
+      | Expr.Arr_get (_, a, i) -> go p_low a ^ "[" ^ go p_low i ^ "]"
+      | Expr.Call (_, name, args) ->
+        fn_name name ^ "(" ^ packed_args (fun e -> go p_low e) args ^ ")"
+    in
+    let rec stmt : type a. indent:int -> a Stmt.stmt -> string =
+      fun ~indent s ->
+      let p1 = pad indent
+      and p2 = pad (indent + 2) in
+      let seq n ss = String.concat "" (List.map (stmt ~indent:n) ss) in
+      match s with
+      | Stmt.Assign ((_, name), e) -> p1 ^ renames name ^ " = " ^ expr e ^ ";\n"
+      | Stmt.Assign_index ((_, name), i, e) ->
+        p1 ^ renames name ^ "[" ^ expr i ^ "] = " ^ expr e ^ ";\n"
+      | Stmt.Let (typ, name, e) ->
+        (match typ with
+         | Types.Array (n, elem) ->
+           p1
+           ^ Types.glsl_name elem
+           ^ " "
+           ^ renames name
+           ^ "["
+           ^ string_of_int n
+           ^ "] = "
+           ^ expr e
+           ^ ";\n"
+         | _ -> p1 ^ Types.glsl_name typ ^ " " ^ renames name ^ " = " ^ expr e ^ ";\n")
+      | Stmt.Expr_stmt e -> p1 ^ expr e ^ ";\n"
+      | Stmt.If (c, thn, els) ->
+        if els = []
+        then p1 ^ "if (" ^ expr c ^ ") {\n" ^ seq (indent + 2) thn ^ p1 ^ "}\n"
+        else
+          p1
+          ^ "if ("
+          ^ expr c
+          ^ ") {\n"
+          ^ seq (indent + 2) thn
+          ^ p1
+          ^ "} else {\n"
+          ^ seq (indent + 2) els
+          ^ p1
+          ^ "}\n"
+      | Stmt.For ((typ, i), start, stop, body) ->
         p1
-        ^ "if ("
-        ^ expr c
-        ^ ") {\n"
-        ^ seq (indent + 2) thn
-        ^ p1
-        ^ "} else {\n"
-        ^ seq (indent + 2) els
+        ^ "for ("
+        ^ Types.glsl_name typ
+        ^ " "
+        ^ renames i
+        ^ " = "
+        ^ expr start
+        ^ "; "
+        ^ renames i
+        ^ " < "
+        ^ expr stop
+        ^ "; "
+        ^ renames i
+        ^ "++) {\n"
+        ^ seq (indent + 2) body
         ^ p1
         ^ "}\n"
-    | Stmt.For ((typ, i), start, stop, body) ->
-      p1
-      ^ "for ("
-      ^ Types.glsl_name typ
-      ^ " "
-      ^ i
-      ^ " = "
-      ^ expr start
-      ^ "; "
-      ^ i
-      ^ " < "
-      ^ expr stop
-      ^ "; "
-      ^ i
-      ^ "++) {\n"
-      ^ seq (indent + 2) body
-      ^ p1
-      ^ "}\n"
-    | Stmt.While (c, body) ->
-      p1 ^ "while (" ^ expr c ^ ") {\n" ^ seq (indent + 2) body ^ p1 ^ "}\n"
-    | Stmt.DoWhile (body, c) ->
-      p1 ^ "do {\n" ^ seq (indent + 2) body ^ p1 ^ "} while (" ^ expr c ^ ");\n"
-    | Stmt.Switch (e, cases, default) ->
-      let case_s (v, body) =
-        p2 ^ "case " ^ string_of_int v ^ ":\n" ^ seq (indent + 4) body ^ p2 ^ "  break;\n"
-      in
-      let dflt =
-        match default with
-        | None -> ""
-        | Some body -> p2 ^ "default:\n" ^ seq (indent + 4) body ^ p2 ^ "  break;\n"
-      in
-      p1
-      ^ "switch ("
-      ^ expr e
-      ^ ") {\n"
-      ^ String.concat "" (List.map case_s cases)
-      ^ dflt
-      ^ p1
-      ^ "}\n"
-    | Stmt.Break -> p1 ^ "break;\n"
-    | Stmt.Continue -> p1 ^ "continue;\n"
-    | Stmt.Discard -> p1 ^ "discard;\n"
-    | Stmt.Block body -> p1 ^ "{\n" ^ seq (indent + 2) body ^ p1 ^ "}\n"
-    | Stmt.Return e -> p1 ^ "return " ^ expr e ^ ";\n"
-    | Stmt.Return_unit -> p1 ^ "return;\n"
-    | Stmt.Fn_apply (name, args) ->
-      p1 ^ fn_name name ^ "(" ^ packed_args (fun e -> expr e) args ^ ");\n"
-    | Stmt.Fn_def _ -> invalid_arg "transpile: function definitions must be top-level"
+      | Stmt.While (c, body) ->
+        p1 ^ "while (" ^ expr c ^ ") {\n" ^ seq (indent + 2) body ^ p1 ^ "}\n"
+      | Stmt.DoWhile (body, c) ->
+        p1 ^ "do {\n" ^ seq (indent + 2) body ^ p1 ^ "} while (" ^ expr c ^ ");\n"
+      | Stmt.Switch (e, cases, default) ->
+        let case_s (v, body) =
+          p2
+          ^ "case "
+          ^ string_of_int v
+          ^ ":\n"
+          ^ seq (indent + 4) body
+          ^ p2
+          ^ "  break;\n"
+        in
+        let dflt =
+          match default with
+          | None -> ""
+          | Some body -> p2 ^ "default:\n" ^ seq (indent + 4) body ^ p2 ^ "  break;\n"
+        in
+        p1
+        ^ "switch ("
+        ^ expr e
+        ^ ") {\n"
+        ^ String.concat "" (List.map case_s cases)
+        ^ dflt
+        ^ p1
+        ^ "}\n"
+      | Stmt.Break -> p1 ^ "break;\n"
+      | Stmt.Continue -> p1 ^ "continue;\n"
+      | Stmt.Discard -> p1 ^ "discard;\n"
+      | Stmt.Block body -> p1 ^ "{\n" ^ seq (indent + 2) body ^ p1 ^ "}\n"
+      | Stmt.Return e -> p1 ^ "return " ^ expr e ^ ";\n"
+      | Stmt.Return_unit -> p1 ^ "return;\n"
+      | Stmt.Fn_apply (name, args) ->
+        p1 ^ fn_name name ^ "(" ^ packed_args (fun e -> expr e) args ^ ");\n"
+      | Stmt.Fn_def _ -> invalid_arg "transpile: function definitions must be top-level"
+    in
+    stmt
   ;;
 
   let ret_ty_name = function
@@ -525,7 +610,7 @@ module Glsl = struct
 
   (* Prototypes first so helpers may call each other regardless of
      definition order (GLSL has no forward references). *)
-  let emit_fn_defs b fns =
+  let emit_fn_defs b stmt fns =
     List.iter
       (fun fd -> Printf.ksprintf (Buffer.add_string b) "%s;\n" (fn_signature fd))
       fns;
@@ -569,8 +654,9 @@ module Glsl = struct
     List.iter
       (fun (Any typ, name) -> addf "out %s %s;\n" (Types.glsl_name typ) name)
       sh.varys;
+    let stmt = make_stmt (local_renames sh.body) in
     let fns, body = split_fns sh.body in
-    emit_fn_defs b fns;
+    emit_fn_defs b stmt fns;
     addf "\nvoid main() {\n";
     List.iter (fun s -> Buffer.add_string b (stmt ~indent:2 s)) body;
     addf "}\n";
@@ -594,8 +680,9 @@ module Glsl = struct
       (fun i (Any typ, name) ->
          addf "layout(location = %d) out %s %s;\n" i (Types.glsl_name typ) name)
       sh.outs;
+    let stmt = make_stmt (local_renames sh.body) in
     let fns, body = split_fns sh.body in
-    emit_fn_defs b fns;
+    emit_fn_defs b stmt fns;
     addf "\nvoid main() {\n";
     List.iter (fun s -> Buffer.add_string b (stmt ~indent:2 s)) body;
     addf "}\n";
@@ -616,6 +703,7 @@ module Wgsl = struct
     ; outs : string list
     ; position : string option
     ; is_vertex : bool
+    ; renames : string -> string (* provisional [_lN] -> per-shader name *)
     }
 
   let ref_of scope name =
@@ -632,11 +720,13 @@ module Wgsl = struct
       then if scope.is_vertex then "output." ^ name else "input." ^ name
       else if List.mem name scope.outs
       then "output." ^ name
-      else name
+      else scope.renames name
   ;;
 
-  let sampler_name : type a. a Expr.t -> string = function
-    | Expr.Var (_, name) -> name ^ "_sampler"
+  let sampler_name : type a. scope -> a Expr.t -> string =
+    fun sc e ->
+    match e with
+    | Expr.Var (_, name) -> sc.renames name ^ "_sampler"
     | _ -> "samp"
   ;;
 
@@ -892,12 +982,12 @@ module Wgsl = struct
     | Expr.UInt_of_int i -> "u32(" ^ go0 i ^ ")"
     | Expr.Int_of_uint u -> "i32(" ^ go0 u ^ ")"
     | Expr.Texture2D (s, uv) ->
-      "textureSample(" ^ go0 s ^ ", " ^ sampler_name s ^ ", " ^ go0 uv ^ ")"
+      "textureSample(" ^ go0 s ^ ", " ^ sampler_name scope s ^ ", " ^ go0 uv ^ ")"
     | Expr.Texture2D_lod (s, uv, l) ->
       "textureSampleLevel("
       ^ go0 s
       ^ ", "
-      ^ sampler_name s
+      ^ sampler_name scope s
       ^ ", "
       ^ go0 uv
       ^ ", "
@@ -908,14 +998,14 @@ module Wgsl = struct
       "textureSampleCompare("
       ^ go0 s
       ^ ", "
-      ^ sampler_name s
+      ^ sampler_name scope s
       ^ ", "
       ^ uv_s
       ^ ".xy, "
       ^ uv_s
       ^ ".z)"
     | Expr.TextureCube (s, d) ->
-      "textureSample(" ^ go0 s ^ ", " ^ sampler_name s ^ ", " ^ go0 d ^ ")"
+      "textureSample(" ^ go0 s ^ ", " ^ sampler_name scope s ^ ", " ^ go0 d ^ ")"
     | Expr.TexelFetch2D (s, c, l) ->
       "textureLoad(" ^ go0 s ^ ", " ^ go0 c ^ ", " ^ go0 l ^ ")"
     | Expr.Arr_make (d, es) ->
@@ -935,7 +1025,14 @@ module Wgsl = struct
     | Stmt.Assign_index ((_, name), i, e) ->
       p1 ^ ref_of scope name ^ "[" ^ expr scope i ^ "] = " ^ expr scope e ^ ";\n"
     | Stmt.Let (typ, name, e) ->
-      p1 ^ "var " ^ name ^ ": " ^ Types.wgsl_name typ ^ " = " ^ expr scope e ^ ";\n"
+      p1
+      ^ "var "
+      ^ scope.renames name
+      ^ ": "
+      ^ Types.wgsl_name typ
+      ^ " = "
+      ^ expr scope e
+      ^ ";\n"
     | Stmt.Expr_stmt e -> p1 ^ "_ = " ^ expr scope e ^ ";\n"
     | Stmt.If (c, thn, els) ->
       if els = []
@@ -954,17 +1051,17 @@ module Wgsl = struct
     | Stmt.For ((typ, i), start, stop, body) ->
       p1
       ^ "for (var "
-      ^ i
+      ^ scope.renames i
       ^ ": "
       ^ Types.wgsl_name typ
       ^ " = "
       ^ expr scope start
       ^ "; "
-      ^ i
+      ^ scope.renames i
       ^ " < "
       ^ expr scope stop
       ^ "; "
-      ^ i
+      ^ scope.renames i
       ^ "++) {\n"
       ^ seq (indent + 2) body
       ^ p1
@@ -1158,6 +1255,7 @@ module Wgsl = struct
       ; outs = []
       ; position = Option.map snd sh.position
       ; is_vertex = true
+      ; renames = local_renames sh.body
       }
     in
     let fns, body = split_fns sh.body in
@@ -1191,6 +1289,7 @@ module Wgsl = struct
       ; outs = List.map snd sh.outs
       ; position = None
       ; is_vertex = false
+      ; renames = local_renames sh.body
       }
     in
     let fns, body = split_fns sh.body in
@@ -1292,6 +1391,13 @@ let validate_shader : type s. bool -> (s, _, _, _) Shader.t -> (unit, string) re
                        (Printf.sprintf
                           "function %S: array parameters are not supported"
                           fd.Stmt.fd_name)
+                   else if Types.is_sampler pty
+                   then
+                     Some
+                       (Printf.sprintf
+                          "function %S: sampler types are not supported in helper \
+                           function signatures"
+                          fd.Stmt.fd_name)
                    else if not (Shader.is_ident pn)
                    then
                      Some
@@ -1307,9 +1413,46 @@ let validate_shader : type s. bool -> (s, _, _, _) Shader.t -> (unit, string) re
               (match fd.Stmt.fd_ret with
                | Some (Any rty) when Types.is_array rty ->
                  err "function %S: array return types are not supported" fd.Stmt.fd_name
+               | Some (Any rty) when Types.is_sampler rty ->
+                 err
+                   "function %S: sampler types are not supported in helper function \
+                    signatures"
+                   fd.Stmt.fd_name
                | _ -> add_fns rest)))
     in
     add_fns fns
+    (* ---- per-function-scope local-name uniqueness ---- *)
+    >>= fun () ->
+    let check_scope label ss =
+      match find_duplicate (let_names_of_stmts false ss) with
+      | None -> Ok ()
+      | Some n -> err "%s: duplicate local name %S" label n
+    in
+    check_scope "main" top_body
+    >>= fun () ->
+    List.fold_left
+      (fun acc fd ->
+         match acc with
+         | Error _ -> acc
+         | Ok () -> check_scope fd.Stmt.fd_name fd.Stmt.fd_body)
+      (Ok ())
+      fns
+    >>= fun () ->
+    let locals =
+      local_names_of_stmts top_body
+      @ List.concat_map
+          (fun fd ->
+             List.map snd fd.Stmt.fd_params @ local_names_of_stmts fd.Stmt.fd_body)
+          fns
+    in
+    let name_collisions =
+      List.find_opt
+        (fun emitted -> List.mem emitted names || List.mem emitted locals)
+        (List.map (fun fd -> fn_name fd.Stmt.fd_name) fns)
+    in
+    (match name_collisions with
+     | Some name -> err "emitted helper name %S collides with a declaration or local" name
+     | None -> Ok ())
     (* ---- bodies ---- *)
     >>= fun () ->
     let check_any pk =
@@ -1347,6 +1490,10 @@ let validate_shader : type s. bool -> (s, _, _, _) Shader.t -> (unit, string) re
                           if Types.is_array (Expr.ty a)
                           then note "array argument to a function")
                      args
+                 | Expr.Frag_coord when is_vertex ->
+                   note "fragment-only expression in vertex shader"
+                 | (Expr.Dpdx_f _ | Expr.Dpdy_f _ | Expr.Fwidth_f _) when is_vertex ->
+                   note "fragment-only derivative in vertex shader"
                  | Expr.Arr_make (d, es) ->
                    (match d with
                     | Types.Array (n, elem) ->
@@ -1389,6 +1536,155 @@ let validate_shader : type s. bool -> (s, _, _, _) Shader.t -> (unit, string) re
                 else go rest))
       in
       go args
+    in
+    let check_variable_scope ~label ~globals ~writable ~allow_frag_coord statements =
+      let check_read reads e =
+        let invalid = ref None in
+        ignore
+          (Expr.exists
+             (fun (type a) (node : a Expr.t) ->
+                (match node with
+                 | Expr.Var (_, name) when not (String_set.mem name reads) ->
+                   if !invalid = None then invalid := Some (`Variable name)
+                 | Expr.Frag_coord when not allow_frag_coord ->
+                   if !invalid = None then invalid := Some `Frag_coord
+                 | _ -> ());
+                false)
+             e);
+        match !invalid with
+        | None -> Ok ()
+        | Some (`Variable name) -> err "%s reads unavailable variable %S" label name
+        | Some `Frag_coord -> err "%s reads unavailable built-in frag_coord" label
+      in
+      let check_write writes name =
+        if String_set.mem name writes
+        then Ok ()
+        else err "%s writes unavailable or read-only variable %S" label name
+      in
+      let ( >>= ) = Result.bind in
+      let rec sequence reads writes = function
+        | [] -> Ok (reads, writes)
+        | stmt :: rest ->
+          statement reads writes stmt
+          >>= fun (reads, writes) -> sequence reads writes rest
+      and block reads writes stmts =
+        match sequence reads writes stmts with
+        | Error _ as e -> e
+        | Ok _ -> Ok ()
+      and branches reads writes branches =
+        List.fold_left
+          (fun acc body -> acc >>= fun () -> block reads writes body)
+          (Ok ())
+          branches
+      and statement reads writes = function
+        | Stmt.Assign ((_, name), e) ->
+          check_write writes name
+          >>= fun () -> check_read reads e >>= fun () -> Ok (reads, writes)
+        | Stmt.Assign_index ((_, name), index, e) ->
+          check_write writes name
+          >>= fun () ->
+          check_read reads index
+          >>= fun () -> check_read reads e >>= fun () -> Ok (reads, writes)
+        | Stmt.Let (_, name, e) ->
+          check_read reads e
+          >>= fun () -> Ok (String_set.add name reads, String_set.add name writes)
+        | Stmt.Expr_stmt e -> check_read reads e >>= fun () -> Ok (reads, writes)
+        | Stmt.If (condition, then_body, else_body) ->
+          check_read reads condition
+          >>= fun () ->
+          branches reads writes [ then_body; else_body ] >>= fun () -> Ok (reads, writes)
+        | Stmt.For ((_, name), start, stop, body) ->
+          check_read reads start
+          >>= fun () ->
+          let loop_reads = String_set.add name reads
+          and loop_writes = String_set.add name writes in
+          check_read loop_reads stop
+          >>= fun () -> block loop_reads loop_writes body >>= fun () -> Ok (reads, writes)
+        | Stmt.While (condition, body) ->
+          check_read reads condition
+          >>= fun () -> block reads writes body >>= fun () -> Ok (reads, writes)
+        | Stmt.DoWhile (body, condition) ->
+          block reads writes body
+          >>= fun () -> check_read reads condition >>= fun () -> Ok (reads, writes)
+        | Stmt.Switch (value, cases, default) ->
+          check_read reads value
+          >>= fun () ->
+          branches
+            reads
+            writes
+            (List.map snd cases
+             @
+             match default with
+             | None -> []
+             | Some body -> [ body ])
+          >>= fun () -> Ok (reads, writes)
+        | Stmt.Block body -> block reads writes body >>= fun () -> Ok (reads, writes)
+        | Stmt.Return e -> check_read reads e >>= fun () -> Ok (reads, writes)
+        | Stmt.Fn_apply (_, args) ->
+          check_packed_args args
+          >>= fun () ->
+          let rec check_args = function
+            | [] -> Ok ()
+            | Expr.Pack e :: rest -> check_read reads e >>= fun () -> check_args rest
+          in
+          check_args args >>= fun () -> Ok (reads, writes)
+        | Stmt.Fn_def _ | Stmt.Break | Stmt.Continue | Stmt.Discard | Stmt.Return_unit ->
+          Ok (reads, writes)
+      in
+      match sequence globals writable statements with
+      | Error _ as e -> e
+      | Ok _ -> Ok ()
+    in
+    let validate_variable_scopes () =
+      let uniforms = String_set.of_list (List.map snd sh.unifs) in
+      let helper_scopes =
+        List.fold_left
+          (fun acc fd ->
+             match acc with
+             | Error _ -> acc
+             | Ok () ->
+               let globals =
+                 List.fold_left
+                   (fun set (_, name) -> String_set.add name set)
+                   uniforms
+                   fd.Stmt.fd_params
+               in
+               check_variable_scope
+                 ~label:(Printf.sprintf "helper %S" fd.Stmt.fd_name)
+                 ~globals
+                 ~writable:String_set.empty
+                 ~allow_frag_coord:false
+                 fd.Stmt.fd_body)
+          (Ok ())
+          fns
+      in
+      match helper_scopes with
+      | Error _ as e -> e
+      | Ok () ->
+        let builtins = if is_vertex then [ "gl_Position" ] else [ "gl_FragCoord" ] in
+        let main_globals =
+          List.fold_left
+            (fun set name -> String_set.add name set)
+            (String_set.of_list names)
+            builtins
+        in
+        let main_writable =
+          if is_vertex
+          then
+            String_set.of_list
+              (List.map snd sh.varys
+               @
+               match sh.position with
+               | None -> []
+               | Some (_, name) -> [ name ])
+          else String_set.of_list (List.map snd sh.outs)
+        in
+        check_variable_scope
+          ~label:"main"
+          ~globals:main_globals
+          ~writable:main_writable
+          ~allow_frag_coord:(not is_vertex)
+          top_body
     in
     let rec validate_stmts ~in_fn ~in_loop ~fn_ret stmts =
       match stmts with
@@ -1525,7 +1821,10 @@ let validate_shader : type s. bool -> (s, _, _, _) Shader.t -> (unit, string) re
         fns
     with
     | Error _ as e -> e
-    | Ok () -> validate_stmts ~in_fn:false ~in_loop:false ~fn_ret:None top_body)
+    | Ok () ->
+      (match validate_stmts ~in_fn:false ~in_loop:false ~fn_ret:None top_body with
+       | Error _ as e -> e
+       | Ok () -> validate_variable_scopes ()))
 ;;
 
 let check_interface

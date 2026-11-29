@@ -33,7 +33,7 @@ Following TigerBeetle's "It Takes Two to Contract": every `.mli` boundary docume
 
 ## 4. Coding Style & Anti-Patterns to Avoid
 - **No Python/TypeScript Patterns:**
-  - Do not mutate variables (`ref`) unless wrapping an imperative GPU/DOM handle; prefer immutable records (`{ state with field = new_val }`) and folds. (Exception: name-generation counters are scoped/reset per shader body to keep emitted sources deterministic.)
+  - Do not mutate variables (`ref`) unless wrapping an imperative GPU/DOM handle; prefer immutable records (`{ state with field = new_val }`) and folds. (Exception: the `S` local-name counter is a monotonic `Atomic` — never reset it, or prebuilt `S.*` blocks and concurrent builds can mint colliding `_lN` names. Provisional names are renumbered per shader at emission by `Transpile.local_renames`, keeping sources deterministic.)
   - Do not use `Obj.magic` or `assert false` as placeholders in production `.ml` files.
 - **Keep Modules Small and Cohesive:** Prefer module functors (`module Make (Backend : BACKEND) = ...`) when sharing logic between a pure-OCaml reference model and a Melange GPU backend.
 - **Formatting:** Run `dune fmt` before finishing so `ocamlformat` formats all `.ml`, `.mli`, and `.mlx` files consistently.

@@ -253,6 +253,49 @@ let ppx_loops_fragment =
        } |}]
 ;;
 
+let ppx_loop_self_bound_fragment =
+  [%shader.fragment
+    {| output o : vec4;
+       void {
+         int acc = 0;
+         for (int j = 0; j < 5 - j; j++) {
+           acc += j;
+         }
+         int i = 9;
+         for (int i = 0; i < 7 - i; i++) {
+           acc += i;
+         }
+         o = vec4(float(acc), 0.0, 0.0, 1.0);
+       } |}]
+;;
+
+let ppx_continue_shadowed_counter_fragment =
+  [%shader.fragment
+    {| output o : vec4;
+       void {
+         for (int i = 0; i < 4; i += 2) {
+           if (true) {
+             int i = 0;
+             continue;
+           }
+         }
+         o = vec4(1.0, 0.0, 0.0, 1.0);
+       } |}]
+;;
+
+(* No explicit [output frag_color] — the PPX must discover the write
+   inside the loop body and synthesize the implicit output. *)
+let ppx_implicit_frag_color_in_loop_fragment =
+  [%shader.fragment
+    {| void {
+         int i = 0;
+         while (i < 4) {
+           frag_color = vec4(1.0, 0.0, 0.0, 1.0);
+           i++;
+         }
+       } |}]
+;;
+
 let ppx_swizzle_vertex =
   [%shader.vertex
     {| attribute position : vec3;
@@ -864,6 +907,55 @@ let test_ppx_loops () =
   Alcotest.(check bool) "continue emitted" true (contains_sub wgsl.fragment "continue")
 ;;
 
+let test_ppx_loop_bound_reads_loop_variable () =
+  let c =
+    compile_validated
+      ~label:"ppx loop bound uses loop variable"
+      ~backends:[ GLSL; GLSL_ES; WGSL ]
+      trivial_vertex
+      ppx_loop_self_bound_fragment
+  in
+  let glsl = prog_of c GLSL in
+  Alcotest.(check bool)
+    "loop bound resolves to canonical loop variable, not outer local"
+    true
+    (contains_sub glsl.fragment "7 - _f")
+;;
+
+let test_ppx_continue_updates_outer_counter () =
+  let c =
+    compile_validated
+      ~label:"ppx continue keeps for-step binding"
+      ~backends:[ GLSL; GLSL_ES; WGSL ]
+      trivial_vertex
+      ppx_continue_shadowed_counter_fragment
+  in
+  let glsl = prog_of c GLSL in
+  Alcotest.(check bool)
+    "continue step updates the loop counter, not the shadowing local"
+    true
+    (contains_sub glsl.fragment "_l1 = _l1 + 2"
+     && not (contains_sub glsl.fragment "_l2 = _l2 + 2"))
+;;
+
+(* The implicit [frag_color] output is discovered through loop bodies:
+   a fragment whose only write is inside [while] still gets the output
+   declaration and validates on every backend. *)
+let test_ppx_implicit_frag_color_in_loop () =
+  let c =
+    compile_validated
+      ~label:"implicit frag_color inside loop"
+      ~backends:[ GLSL; GLSL_ES; WGSL ]
+      trivial_vertex
+      ppx_implicit_frag_color_in_loop_fragment
+  in
+  let glsl = prog_of c GLSL in
+  Alcotest.(check bool)
+    "implicit frag_color output emitted for loop-body write"
+    true
+    (contains_sub glsl.fragment "frag_color")
+;;
+
 (* PPX swizzle writes: v.<mask> = e, v.<mask> op= e, and v.x++ lower to
    temp-snapshot + whole-vector rebuilds (WGSL has no swizzle assignment).
    Validated end-to-end by naga and glslangValidator. *)
@@ -1462,6 +1554,196 @@ let expect_invalid_arg f =
   | exception Invalid_argument _ -> ()
 ;;
 
+let expect_validation_error = function
+  | Error _ -> ()
+  | Ok () -> Alcotest.fail "expected validate_shader to reject malformed IR"
+;;
+
+let raw_vertex ?(unifs = []) body
+  : (Shaders_utils.Shader.vertex_stage, _, _, _) Shaders_utils.Shader.t
+  =
+  { attrs = []
+  ; unifs
+  ; varys = []
+  ; outs = []
+  ; position = Some (Shaders_utils.Types.Vec4, "gl_Position")
+  ; body
+  }
+;;
+
+let raw_fragment ?(unifs = []) body
+  : (Shaders_utils.Shader.fragment_stage, _, _, _) Shaders_utils.Shader.t
+  =
+  { attrs = []; unifs; varys = []; outs = []; position = None; body }
+;;
+
+let raw_fn name params ret body =
+  Shaders_utils.Stmt.Fn_def
+    { fd_name = name; fd_params = params; fd_ret = ret; fd_body = body }
+;;
+
+let test_helper_cannot_read_attribute () =
+  let vb = Vertex.create () in
+  let vb, position = Vertex.attribute "position" Ty.vec3 vb in
+  let vs =
+    Vertex.body vb (fun _ -> Fn.def0 "get_x" Ty.float (E.v3x position) (fun _ -> []))
+  in
+  let fs = Fragment.body (Fragment.create ()) [] in
+  match Compile.pair ~backend:GLSL vs fs with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "helper reading a vertex attribute should be rejected"
+;;
+
+let test_helper_cannot_capture_outer_local () =
+  let vs =
+    Vertex.body (Vertex.create ()) (fun _ ->
+      S.var (E.float 1.) (fun captured ->
+        Fn.def0 "get_outer" Ty.float (S.read captured) (fun _ -> [])))
+  in
+  let fs = Fragment.body (Fragment.create ()) [] in
+  match Compile.pair ~backend:GLSL vs fs with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "helper capturing a main local should be rejected"
+;;
+
+let test_generated_helper_name_collision_rejected () =
+  let malformed =
+    raw_vertex
+      [ raw_fn
+          "shade"
+          [ Shaders_utils.Types.Any Shaders_utils.Types.Float, "_fn_shade" ]
+          None
+          []
+      ]
+  in
+  expect_validation_error (Shaders_of_ocaml__Transpile.validate_shader true malformed)
+;;
+
+let test_fn_prefix_reserved_in_validator () =
+  let malformed =
+    raw_vertex
+      ~unifs:[ Shaders_utils.Types.Any Shaders_utils.Types.Float, "_fn_shade" ]
+      [ raw_fn
+          "shade"
+          []
+          (Some (Shaders_utils.Types.Any Shaders_utils.Types.Float))
+          [ Shaders_utils.Stmt.Return (Shaders_utils.Expr.Float_const 1.) ]
+      ]
+  in
+  expect_validation_error (Shaders_of_ocaml__Transpile.validate_shader true malformed)
+;;
+
+let test_fn_sampler_signature_rejected () =
+  expect_invalid_arg (fun () ->
+    ignore (Fn.def1 "sample" Ty.sampler2d Ty.float (fun _ -> E.float 1.) (fun _ -> [])));
+  expect_validation_error
+    (Shaders_of_ocaml__Transpile.validate_shader
+       false
+       (raw_fragment
+          [ raw_fn
+              "sampler_param"
+              [ Shaders_utils.Types.Any Shaders_utils.Types.Sampler2D, "_p0" ]
+              (Some (Shaders_utils.Types.Any Shaders_utils.Types.Float))
+              [ Shaders_utils.Stmt.Return (Shaders_utils.Expr.Float_const 1.) ]
+          ]));
+  expect_validation_error
+    (Shaders_of_ocaml__Transpile.validate_shader
+       false
+       (raw_fragment
+          [ raw_fn
+              "sampler_return"
+              []
+              (Some (Shaders_utils.Types.Any Shaders_utils.Types.Sampler2D))
+              []
+          ]))
+;;
+
+let test_uniform_sampler_in_helper_supported () =
+  let fb = Fragment.create () in
+  let fb, tex = Fragment.uniform "tex" Ty.sampler2d fb in
+  let fb, out = Fragment.output "frag_color" Ty.vec4 fb in
+  let fs =
+    Fragment.body
+      fb
+      (Fn.def0
+         "sample_tex"
+         Ty.vec4
+         (E.texture2d tex (E.vec2 (E.float 0.) (E.float 0.)))
+         (fun sample_tex -> [ S.assign out (sample_tex ()) ]))
+  in
+  ignore
+    (compile_validated
+       ~label:"module-scope sampler in helper"
+       ~backends:[ GLSL; WGSL ]
+       trivial_vertex
+       fs)
+;;
+
+let test_fn_prefix_rejected_at_declaration () =
+  expect_invalid_arg (fun () ->
+    ignore (Vertex.uniform "_fn_shade" Ty.float (Vertex.create ())))
+;;
+
+let test_fragment_only_ops_are_stage_checked () =
+  let expect_vertex_error vs =
+    match Compile.pair ~backend:GLSL vs (Fragment.body (Fragment.create ()) []) with
+    | Error _ -> ()
+    | Ok _ ->
+      Alcotest.fail "fragment-only operation should be rejected in a vertex shader"
+  in
+  let vs_frag_coord =
+    Vertex.body (Vertex.create ()) (fun glpos -> [ S.assign glpos (E.frag_coord ()) ])
+  in
+  expect_vertex_error vs_frag_coord;
+  let vs_derivative =
+    Vertex.body (Vertex.create ()) (fun _ -> [ S.eval (E.dpdx_f (E.float 1.)) ])
+  in
+  expect_vertex_error vs_derivative;
+  let vb = Vertex.create () in
+  let vb, position = Vertex.attribute "position" Ty.vec3 vb in
+  let vs_helper =
+    Vertex.body vb (fun glpos ->
+      Fn.def0
+        "differentiate"
+        Ty.float
+        (E.dpdx_f (E.v3x position))
+        (fun differentiate ->
+           [ S.assign
+               glpos
+               (E.vec4 (differentiate ()) (E.float 0.) (E.float 0.) (E.float 1.))
+           ]))
+  in
+  expect_vertex_error vs_helper;
+  let fb = Fragment.create () in
+  let fb, out = Fragment.output "frag_color" Ty.vec4 fb in
+  let fs =
+    Fragment.body
+      fb
+      (Fn.def0
+         "differentiate"
+         Ty.float
+         (E.dpdx_f (E.float 1.))
+         (fun differentiate ->
+            [ S.assign
+                out
+                (E.vec4
+                   (differentiate ())
+                   (E.v4x (E.frag_coord ()))
+                   (E.v4y (E.frag_coord ()))
+                   (E.float 1.))
+            ]))
+  in
+  List.iter
+    (fun backend ->
+       match Compile.pair ~backend trivial_vertex fs with
+       | Ok _ -> ()
+       | Error error ->
+         Alcotest.failf
+           "fragment-only operations should remain valid: %s"
+           (string_of_error error))
+    [ GLSL; WGSL ]
+;;
+
 (* Producer-side: the façade rejects whole-array assignment at build
    time, before any shader source is emitted. *)
 let test_array_whole_assign_rejected () =
@@ -1482,6 +1764,63 @@ let test_array_copy_init_rejected () =
       S.var
         (E.array (Ty.array 2 Ty.float) [ E.float 0.; E.float 1. ])
         (fun w1 -> S.var (S.read w1) (fun _w2 -> []))))
+;;
+
+(* Regression: a reusable [S.*] block built BEFORE [Vertex.body] mints
+   its [_lN] names from the same counter as in-body locals.  [S.reset]
+   used to rewind that counter per body, so the block's [_l1] collided
+   with an in-body [_l1] in the same scope and broke GPU compilation.
+   The counter is monotonic now: every minted name is unique. *)
+let test_prebuilt_block_local_names () =
+  let offset_block =
+    S.var (E.float 0.5) (fun o ->
+      S.var (E.float 1.5) (fun p -> [ S.assign o (S.read p) ]))
+  in
+  let vb = Vertex.create () in
+  let vs =
+    Vertex.body vb (fun glpos ->
+      offset_block
+      @ S.var (E.float 2.) (fun x ->
+        [ S.assign glpos (E.vec4 (S.read x) (S.read x) (S.read x) (E.float 1.)) ]))
+  in
+  let fb = Fragment.create () in
+  let fb, frag_color = Fragment.output "frag_color" Ty.vec4 fb in
+  let fs =
+    Fragment.body
+      fb
+      [ S.assign frag_color (E.vec4 (E.float 0.) (E.float 0.) (E.float 0.) (E.float 1.)) ]
+  in
+  ignore (compile_validated ~label:"prebuilt block locals" ~backends:[ GLSL; WGSL ] vs fs)
+;;
+
+(* Determinism: provisional [_lN] names depend on allocation history,
+   but emission renumbers [Stmt.Let] binders per shader — the same
+   fragment built before and after unrelated local allocations produces
+   byte-identical GLSL and WGSL sources. *)
+let test_local_names_normalized_per_shader () =
+  let build_frag () =
+    let fb = Fragment.create () in
+    let fb, frag_color = Fragment.output "frag_color" Ty.vec4 fb in
+    Fragment.body
+      fb
+      (S.var (E.float 0.25) (fun k ->
+         [ S.assign frag_color (E.vec4 (S.read k) (S.read k) (S.read k) (E.float 1.)) ]))
+  in
+  let fs_a = build_frag () in
+  let _ = Vertex.body (Vertex.create ()) (fun _ -> S.var (E.float 1.) (fun _ -> [])) in
+  let fs_b = build_frag () in
+  let check_pair ~label backend =
+    let prog_a = compile_ok ~label:(label ^ " a") ~backend trivial_vertex fs_a in
+    let prog_b = compile_ok ~label:(label ^ " b") ~backend trivial_vertex fs_b in
+    validate_backend ~label:(label ^ " a") backend prog_a;
+    validate_backend ~label:(label ^ " b") backend prog_b;
+    if prog_a.vertex <> prog_b.vertex || prog_a.fragment <> prog_b.fragment
+    then Alcotest.failf "%s: sources differ across build history" label;
+    if not (contains_sub prog_a.fragment "_l1")
+    then Alcotest.failf "%s: expected normalized _l1 local" label
+  in
+  check_pair ~label:"GLSL" GLSL;
+  check_pair ~label:"WGSL" WGSL
 ;;
 
 (* Producer-side: the Build monad applies the same array rejection as
@@ -2142,6 +2481,18 @@ let () =
             `Slow
             test_ppx_loops
         ; Alcotest.test_case
+            "loop bounds resolve the new loop variable"
+            `Quick
+            test_ppx_loop_bound_reads_loop_variable
+        ; Alcotest.test_case
+            "continue steps update the for counter"
+            `Quick
+            test_ppx_continue_updates_outer_counter
+        ; Alcotest.test_case
+            "implicit frag_color discovered in loop body"
+            `Quick
+            test_ppx_implicit_frag_color_in_loop
+        ; Alcotest.test_case
             "swizzle writes, compound swizzles, ++ on components"
             `Slow
             test_ppx_swizzle_writes
@@ -2207,6 +2558,38 @@ let () =
             `Quick
             test_array_whole_assign_rejected
         ; Alcotest.test_case
+            "helper cannot read an attribute"
+            `Quick
+            test_helper_cannot_read_attribute
+        ; Alcotest.test_case
+            "helper cannot capture an outer local"
+            `Quick
+            test_helper_cannot_capture_outer_local
+        ; Alcotest.test_case
+            "emitted helper name collision rejected"
+            `Quick
+            test_generated_helper_name_collision_rejected
+        ; Alcotest.test_case
+            "_fn_ declaration rejected by validator"
+            `Quick
+            test_fn_prefix_reserved_in_validator
+        ; Alcotest.test_case
+            "sampler helper signatures rejected"
+            `Quick
+            test_fn_sampler_signature_rejected
+        ; Alcotest.test_case
+            "module sampler works in helpers"
+            `Quick
+            test_uniform_sampler_in_helper_supported
+        ; Alcotest.test_case
+            "_fn_ declaration rejected by builder"
+            `Quick
+            test_fn_prefix_rejected_at_declaration
+        ; Alcotest.test_case
+            "fragment-only operations are stage checked"
+            `Quick
+            test_fragment_only_ops_are_stage_checked
+        ; Alcotest.test_case
             "array copy init rejected"
             `Quick
             test_array_copy_init_rejected
@@ -2214,6 +2597,14 @@ let () =
             "Build decl array type rejected"
             `Quick
             test_build_decl_array_rejected
+        ; Alcotest.test_case
+            "prebuilt block local names unique"
+            `Quick
+            test_prebuilt_block_local_names
+        ; Alcotest.test_case
+            "local names normalized per shader"
+            `Quick
+            test_local_names_normalized_per_shader
         ; Alcotest.test_case "nested Fn_def rejected" `Quick test_nested_fn_def_rejected
         ; Alcotest.test_case
             "undefined helper call rejected"

@@ -104,20 +104,6 @@ let resolve_array_local tbl locals loc name =
     raise_err loc "shader: unbound identifier %S" name
 ;;
 
-(* Rewrite [continue]s belonging to a general for-loop (while-lowered)
-   into [step; continue] so the step still runs, matching C semantics.
-   Does not descend into nested loops. *)
-let rec rewrite_loop_continues step stmts =
-  List.concat_map
-    (function
-      | SContinue cloc -> [ step; SContinue cloc ]
-      | SIf (l, c, t, e) ->
-        [ SIf (l, c, rewrite_loop_continues step t, rewrite_loop_continues step e) ]
-      | (SFor _ | SForGen _ | SWhile _) as s -> [ s ]
-      | s -> [ s ])
-    stmts
-;;
-
 (* Emission context: everything fixed for the whole payload — the stage
    kind, declaration/function tables, handle supply, and name generators.
    Bundled so emit_stmt/emit_seq/emit_swizzle_write/emit_fn don't thread
@@ -134,14 +120,16 @@ type emit_ctx =
 
 (* Scope-varying emission state: [es_locals] grows in nested blocks,
    [es_declared] tracks names declared in *this* block (same-scope
-   duplicate diagnostics), and [es_in_helper]/[es_fn_ret]/[es_in_loop]
-   mark the enclosing context (helper body, return type, loop body). *)
+   duplicate diagnostics), [es_in_helper]/[es_fn_ret]/[es_in_loop] mark
+   the enclosing context, and [es_loop_step] carries the pre-bound update
+   for [continue] in a general for-loop. *)
 type emit_scope =
   { es_locals : local list
   ; es_declared : string list
   ; es_in_helper : bool
   ; es_fn_ret : ty option
   ; es_in_loop : bool
+  ; es_loop_step : expression option
   }
 
 (* Emit one non-declaration statement. See [emit_scope] for the meaning of
@@ -269,23 +257,33 @@ let rec emit_stmt ctx scope s =
     in
     if condition_ty <> Bool
     then raise_err loc "shader: while condition must have type bool";
-    let body_e = emit_seq ctx { scope with es_declared = []; es_in_loop = true } body in
+    let body_e =
+      emit_seq
+        ctx
+        { scope with es_declared = []; es_in_loop = true; es_loop_step = None }
+        body
+    in
     e_apply (e_fun "S.while_") [ condition_expr; body_e ]
   | SFor (loc, name, init, stop, body) ->
     let init_ty, init_e =
       type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl init
     in
     if init_ty <> Int then raise_err loc "shader: for-loop start must have type int";
-    let stop_ty, stop_e =
-      type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl stop
-    in
-    if stop_ty <> Int then raise_err loc "shader: for-loop bound must have type int";
     let sname = new_for_name () in
     let locals' = LForVar (name, Int, sname) :: locals in
+    let stop_ty, stop_e =
+      type_expr ~handles ~locals:locals' ~position_handle ~kind ~fntbl ~in_helper tbl stop
+    in
+    if stop_ty <> Int then raise_err loc "shader: for-loop bound must have type int";
     let body_e =
       emit_seq
         ctx
-        { scope with es_locals = locals'; es_declared = []; es_in_loop = true }
+        { scope with
+          es_locals = locals'
+        ; es_declared = []
+        ; es_in_loop = true
+        ; es_loop_step = None
+        }
         body
     in
     e_apply (e_fun "S.for_") [ e_mkvar loc Int sname; init_e; stop_e; body_e ]
@@ -408,12 +406,18 @@ and emit_seq ctx scope stmts =
       ; es_in_helper = in_helper
       ; es_fn_ret = fn_ret
       ; es_in_loop = in_loop
+      ; es_loop_step = loop_step
       }
     =
     scope
   in
   let rec take acc = function
     | [] -> List.rev acc, []
+    | (SContinue _ as stmt) :: rest ->
+      let continue = emit_stmt ctx scope stmt in
+      (match loop_step with
+       | None -> take (continue :: acc) rest
+       | Some step -> take (continue :: step :: acc) rest)
     | (SLocal _ :: _ | SForGen _ :: _ | SSwizzleAssign _ :: _ | SSwizzleCompound _ :: _)
       as rest -> List.rev acc, rest
     | s :: rest -> take (emit_stmt ctx scope s :: acc) rest
@@ -485,11 +489,22 @@ and emit_seq ctx scope stmts =
       type_expr ~handles ~locals:locals' ~position_handle ~kind ~fntbl ~in_helper tbl cond
     in
     if cond_ty <> Bool then raise_err loc "shader: for condition must have type bool";
+    let step_e = emit_stmt ctx { scope with es_locals = locals' } step in
     let body_e =
       emit_seq
         ctx
-        { scope with es_locals = locals'; es_declared = []; es_in_loop = true }
-        (rewrite_loop_continues step body @ [ step ])
+        { scope with
+          es_locals = locals'
+        ; es_declared = []
+        ; es_in_loop = true
+        ; es_loop_step = Some step_e
+        }
+        body
+    in
+    let body_e =
+      e_apply
+        (e_fun "List.append")
+        [ body_e; Ast_builder.Default.elist ~loc:Location.none [ step_e ] ]
     in
     let while_e = e_apply (e_fun "S.while_") [ cond_e; body_e ] in
     let loop_e =
@@ -735,6 +750,7 @@ let emit_fn ctx (f : fndef) =
       ; es_in_helper = true
       ; es_fn_ret = f.f_ret
       ; es_in_loop = false
+      ; es_loop_step = None
       }
       f.f_body
   in
@@ -787,6 +803,7 @@ let emit_payload (p : payload) =
       ; es_in_helper = false
       ; es_fn_ret = None
       ; es_in_loop = false
+      ; es_loop_step = None
       }
       p.s_body
   in

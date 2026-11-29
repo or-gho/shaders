@@ -173,7 +173,8 @@ let decl_names b = List.map snd (b.b_attrs @ b.b_unifs @ b.b_varys @ b.b_outs)
 
 (* Names the compiler generates for its own bindings: [_lN] local
    variables, [_pN] helper parameters, [_fN] canonical for-loop
-   variables. Users may not declare identifiers in these namespaces. *)
+   variables, and [_fn_<name>] helper functions. Users may not declare
+   identifiers in these namespaces. *)
 let is_generated_prefix name =
   String.length name >= 2
   && (String.sub name 0 2 = "_l"
@@ -183,7 +184,7 @@ let is_generated_prefix name =
   let rec digits i =
     i = String.length name || (name.[i] >= '0' && name.[i] <= '9' && digits (i + 1))
   in
-  digits 2
+  digits 2 || String.starts_with ~prefix:"_fn_" name
 ;;
 
 let check_name kind name (existing : string list) =

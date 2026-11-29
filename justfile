@@ -36,11 +36,11 @@ clean:
 
 # Build Melange + MLX Shader Studio web bundle
 web:
-    dune build @/home/m/ocaml-projects/shaders/web
+    dune build @web
 
 # Start Vite dev server for the Shader Studio UI (http://localhost:8000)
 web-dev:
-    dune build @/home/m/ocaml-projects/shaders/web && npm run web:dev
+    dune build @web && npm run web:dev
 
 # Build web bundle and run headless Chromium WebGL2 + WebGPU Playwright tests
 web-test:

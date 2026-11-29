@@ -151,12 +151,12 @@ try {
   await page.waitForFunction(() =>
     document.querySelector('#status')?.textContent.includes('camera(yaw=0.70'))
   const orbitedView = await glCanvas.screenshot()
-  assert.notEqual(orbitedView, defaultView, 'camera drag did not change the preview')
+  assert.ok(!defaultView.equals(orbitedView), 'camera drag did not change the preview')
   await page.click('#reset-camera')
   await page.waitForFunction(() =>
     document.querySelector('#status')?.textContent.includes('camera(yaw=0.00 pitch=0.00 zoom=1.00'))
   const resetView = await glCanvas.screenshot()
-  assert.notEqual(resetView, orbitedView, 'Reset Camera did not restore the preview orientation')
+  assert.ok(!orbitedView.equals(resetView), 'Reset Camera did not restore the preview orientation')
 
   await page.selectOption('#backend', 'webgpu')
   await page.waitForFunction(() =>

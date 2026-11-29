@@ -47,7 +47,7 @@ Missing validator binaries **fail loudly** — never silently skip shader valida
 ### A. Expect / Snapshot Tests (`ppx_expect`)
 - **Use for:** Readable golden outputs of formatted IR, serialized data, error messages, and generated `GLSL_ES` / `WGSL` shaders.
 - **Write composable helpers:** Pass inputs and expected snapshots into helper functions rather than duplicating setup boilerplate across tests.
-- **Keep snapshots deterministic:** Local variable names are generated from a per-shader counter reset at each `Vertex.body`/`Fragment.body`/`Build.body`, so emitted sources are reproducible regardless of test order.
+- **Keep snapshots deterministic:** `S` mints provisional `_lN` names from a monotonic counter (never reset — prebuilt blocks and concurrent builds must not collide), and `Transpile.local_renames` renumbers `Stmt.Let` binders sequentially per shader at emission, so emitted sources are reproducible regardless of build order.
 
 ### B. Property-Based & Refinement Tests (`QCheck`)
 - **Use for:** Stateless math, AST transformations, and compiler parity (`PPX = eDSL`, `Observe(Impl(x)) = Spec(x)`).

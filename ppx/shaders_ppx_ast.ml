@@ -234,7 +234,8 @@ let wgsl_keywords =
 
 (* Names the compiler generates for its own bindings: [_lN] local
    variables, [_pN] helper parameters, [_fN] canonical for-loop
-   variables — same rule as [Shader.is_generated_prefix]. *)
+   variables, and [_fn_<name>] helper functions — same rule as
+   [Shader.is_generated_prefix]. *)
 let is_generated_prefix name =
   String.length name >= 2
   && (String.sub name 0 2 = "_l"
@@ -244,7 +245,7 @@ let is_generated_prefix name =
   let rec digits i =
     i = String.length name || (name.[i] >= '0' && name.[i] <= '9' && digits (i + 1))
   in
-  digits 2
+  digits 2 || String.starts_with ~prefix:"_fn_" name
 ;;
 
 let is_reserved_name name =

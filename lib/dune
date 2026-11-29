@@ -1,6 +1,6 @@
 (library
  (name shaders_of_ocaml)
  (public_name shaders_of_ocaml.core)
- (modes native melange)
+ (modes byte native melange)
  (modules shaders_of_ocaml transpile)
  (libraries shaders_utils))

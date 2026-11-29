@@ -833,6 +833,10 @@ let parse_payload kind loc s =
       assigns_frag_color then_body
       || assigns_frag_color else_body
       || assigns_frag_color rest
+    | SFor (_, _, _, _, body) :: rest | SWhile (_, _, body) :: rest ->
+      assigns_frag_color body || assigns_frag_color rest
+    | SForGen (_, _, _, _, _, _, body) :: rest ->
+      assigns_frag_color body || assigns_frag_color rest
     | _ :: rest -> assigns_frag_color rest
   in
   let body_assigns_frag_color = kind = `Fragment && assigns_frag_color body in

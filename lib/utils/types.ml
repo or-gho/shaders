@@ -146,6 +146,17 @@ let is_array : type a. a t -> bool = function
   | _ -> false
 ;;
 
+let is_sampler : type a. a t -> bool = function
+  | Sampler2D
+  | Sampler3D
+  | SamplerCube
+  | Sampler2DArray
+  | Sampler2DShadow
+  | ISampler2D
+  | USampler2D -> true
+  | _ -> false
+;;
+
 (* Element type descriptor of an array type — only [Array] constructors
    can inhabit ['a farray t], so the fallback is unreachable. *)
 let array_elem : type a. a farray t -> a t = function

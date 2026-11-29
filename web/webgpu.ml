@@ -595,19 +595,34 @@ type render_target =
   ; format : string
   }
 
-let render_target device (frame : frame) canvas =
+(* Surface textures returned by [getCurrentTexture] are only valid for
+   the current frame: they can expire while an async pipeline wait is
+   in flight, and a concurrent [configure] invalidates them.  The plan
+   therefore resolves everything synchronous up front (canvas format,
+   context handle) but defers [configure]/[getCurrentTexture]/[createView]
+   to [acquire], which the caller runs immediately before encoding. *)
+type render_target_plan =
+  { plan_format : string
+  ; acquire : unit -> render_target
+  }
+
+let render_target_plan device (frame : frame) canvas : render_target_plan =
   match canvas with
   | None ->
-    let texture =
-      create_texture
-        device
-        [%mel.obj
-          { size = [| frame.width; frame.height |]
-          ; format = "rgba8unorm"
-          ; usage = texture_usage_render_attachment lor texture_usage_copy_src
-          }]
-    in
-    { view = create_view texture (); texture = Some texture; format = "rgba8unorm" }
+    { plan_format = "rgba8unorm"
+    ; acquire =
+        (fun () ->
+          let texture =
+            create_texture
+              device
+              [%mel.obj
+                { size = [| frame.width; frame.height |]
+                ; format = "rgba8unorm"
+                ; usage = texture_usage_render_attachment lor texture_usage_copy_src
+                }]
+          in
+          { view = create_view texture (); texture = Some texture; format = "rgba8unorm" })
+    }
   | Some canvas ->
     let gpu =
       match Js.Nullable.toOption (get_gpu (get_navigator Webapi.Dom.window)) with
@@ -620,16 +635,22 @@ let render_target device (frame : frame) canvas =
       | Some context -> context
       | None -> failwith "Unable to acquire WebGPU context for the preview canvas"
     in
-    configure_canvas_context context [%mel.obj { device; format; alphaMode = "opaque" }];
-    let texture = get_current_texture context () in
-    { view = create_view texture (); texture = None; format }
+    { plan_format = format
+    ; acquire =
+        (fun () ->
+          configure_canvas_context
+            context
+            [%mel.obj { device; format; alphaMode = "opaque" }];
+          let texture = get_current_texture context () in
+          { view = create_view texture (); texture = None; format })
+    }
 ;;
 
 let render_frame_internal (frame : frame) canvas =
   check_bindings_layout frame.bindings;
   let* device = get_device () in
-  let target = render_target device frame canvas in
-  let* pipeline = create_pipeline device frame ~target_format:target.format in
+  let target_plan = render_target_plan device frame canvas in
+  let* pipeline = create_pipeline device frame ~target_format:target_plan.plan_format in
   let vertex_size = Js.Typed_array.Float32Array.byteLength frame.vertex_data in
   let vertex_buffer =
     create_buffer
@@ -681,6 +702,10 @@ let render_frame_internal (frame : frame) canvas =
         ; usage = texture_usage_render_attachment
         }]
   in
+  (* All asynchronous preparation (device, shader compilation, pipeline,
+     buffers, bind groups) is complete: acquire the surface texture now
+     so it cannot expire before the draw is encoded and submitted. *)
+  let target = target_plan.acquire () in
   let readback =
     match target.texture with
     | None -> None

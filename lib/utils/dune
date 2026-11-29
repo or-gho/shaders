@@ -1,5 +1,5 @@
 (library
  (name shaders_utils)
  (public_name shaders_of_ocaml.utils)
- (modes native melange)
+ (modes byte native melange)
  (modules types expr stmt shader))

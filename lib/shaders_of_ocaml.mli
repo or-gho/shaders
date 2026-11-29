@@ -428,8 +428,11 @@ module S : sig
 
         {i Invariant} Array-typed [init] must be built with {!E.array};
         whole-array copies are not expressible in GLSL/WGSL and raise
-        [Invalid_argument]. Local names are generated as [_lN] per shader
-        body — users cannot choose them. *)
+        [Invalid_argument]. Local names are minted as provisional [_lN]
+        from a monotonic counter — never reused, even across prebuilt
+        blocks or concurrent builds — and are renumbered sequentially
+        per shader at emission, so generated sources are deterministic.
+        Users cannot choose them. *)
   val let_ : 'a expr -> ('a expr -> 'stage block) -> 'stage block
 
   (** [var init k] declares a mutable local initialised to [init];
@@ -494,9 +497,26 @@ end
       Each [def*] declares a shader helper and passes the caller-side
       function that emits a call to it to its continuation [k]. The
       caller function is fully typed, so argument counts and types are
-      checked by OCaml. Helpers cannot read varyings, attributes,
-      fragment outputs, [frag_coord], or [gl_Position]; pass them as
-      parameters instead. *)
+      checked by OCaml. Helper parameters and return values must be
+      non-sampler, non-array types. A helper may read only its parameters,
+      locals declared in its own body, and module-scope uniforms; it
+      cannot capture outer locals or read stage attributes, varyings,
+      outputs, or built-ins such as [frag_coord] and [gl_Position]. Pass
+      stage values as helper parameters instead. Names beginning with
+      [_fn_] are reserved for emitted helper functions.
+
+      {[
+        let vb = Vertex.create () in
+        let vb, position = Vertex.attribute "position" Ty.vec3 vb in
+        Vertex.body vb (fun glpos ->
+          Fn.def1 "x_of" Ty.vec3 Ty.float E.v3x (fun x_of ->
+            [ S.assign glpos
+                (E.vec4_of_vec3 (E.vec3_splat (x_of position)) (E.float 1.0))
+            ]))
+      ]}
+
+      The stage [main] body may read its stage declarations and its own
+      local binders; helpers do not inherit that scope. *)
 
 module Fn : sig
   (** [def0 name ret body k] defines a nullary helper returning [ret]
@@ -671,11 +691,13 @@ module Private : sig
           name; [ret] is [None] for [void].
 
           {i Contract} [name] must be a unique, valid shader identifier
-          (not a GLSL/WGSL keyword, not [_gl_]/[__]/[_lN]/[_pN]/[_fN]
-          prefixed). Parameter names must likewise be valid and unique
-          within the function; parameter and return types must not be
-          arrays. Definitions must appear at the top level of a shader
-          body — nesting inside control flow is rejected at compile time. *)
+          (not a GLSL/WGSL keyword, not [_gl_]/[__]/[_lN]/[_pN]/[_fN],
+          or [_fn_] prefixed). Parameter names must likewise be valid and
+          unique within the function; parameter and return types must not
+          be arrays or samplers. A helper may read only its parameters,
+          body-local binders, and module-scope uniforms. Definitions must
+          appear at the top level of a shader body — nesting inside
+          control flow is rejected at compile time. *)
     val fn_def
       :  string
       -> (any_typ * string) list

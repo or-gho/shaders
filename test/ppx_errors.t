@@ -711,3 +711,51 @@ Locals reject every generated prefix, not just [_pN].
                                                 ^^^
   Error: shader: "_f3" is reserved
   [2]
+
+The helper-emission prefix is reserved in declarations.
+
+  $ cat > c59.ml <<'EOF'
+  > let _ = [%shader.vertex {| uniform _fn_shade : float; void { } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c59.ml
+  File "c59.ml", line 1, characters 35-44:
+  1 | let _ = [%shader.vertex {| uniform _fn_shade : float; void { } |}];;
+                                         ^^^^^^^^^
+  Error: shader: "_fn_shade" is reserved
+  [2]
+
+`frag_coord()` is only valid in fragment shaders.
+
+  $ cat > c60.ml <<'EOF'
+  > let _ = [%shader.vertex {| void { gl_Position = frag_coord(); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c60.ml
+  File "c60.ml", line 1, characters 48-58:
+  1 | let _ = [%shader.vertex {| void { gl_Position = frag_coord(); } |}];;
+                                                      ^^^^^^^^^^
+  Error: shader: frag_coord() is only valid in a fragment shader
+  [2]
+
+Derivatives are only valid in fragment shaders.
+
+  $ cat > c61.ml <<'EOF'
+  > let _ = [%shader.vertex {| void { float dx = dpdx(1.0); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c61.ml
+  File "c61.ml", line 1, characters 45-49:
+  1 | let _ = [%shader.vertex {| void { float dx = dpdx(1.0); } |}];;
+                                                   ^^^^
+  Error: shader: dpdx is only valid in a fragment shader
+  [2]
+
+Derivatives in helper bodies are also checked against the shader stage.
+
+  $ cat > c62.ml <<'EOF'
+  > let _ = [%shader.vertex {| float dx() { return dpdx(1.0); } void { gl_Position = vec4(dx()); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c62.ml
+  File "c62.ml", line 1, characters 47-51:
+  1 | let _ = [%shader.vertex {| float dx() { return dpdx(1.0); } void { gl_Position = vec4(dx()); } |}];;
+                                                     ^^^^
+  Error: shader: dpdx is only valid in a fragment shader
+  [2]

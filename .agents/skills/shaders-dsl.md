@@ -33,14 +33,14 @@ let fragment_shader =
 ```
 - Bodies: type-first locals (incl. `T name[N] = T[N](...)`), `w[i]` reads/writes/`op=`/`++`, reassignment, compound assigns, `++`/`--`, swizzle writes (`v.xy = e`, `v.rgb *= 0.5`, `v.x++`), `for`/`while` + `break`/`continue`, `if`/`else`, `discard`, helpers with `return`, splats, swizzles.
 - Swizzle writes: float `vec2`/`vec3`/`vec4` only, unique in-range mask components, writable locals/varyings/outputs/`gl_Position`; lowered via temp snapshot + whole-vector rebuild (WGSL forbids swizzle assignment).
-- Helpers cannot read varyings/attributes/outputs/`frag_coord()`/`gl_Position` — pass as params. `break`/`continue` rejected inside helpers and outside loops.
-- PPX internals live in `ppx/shaders_ppx_{ast,parse,check,emit}.ml` behind a thin `shaders_ppx.ml` entrypoint. Name validation is unified in `check_decl_name`/`check_local_name` (`shaders_ppx_check.ml`) and mirrors `Shader.check_name`'s full reserved set — `gl_`/`__` prefixes, GLSL+WGSL keywords, and generated `_lN`/`_pN`/`_fN` — so bad names are located PPX errors, not runtime `Invalid_argument`s.
+- Helpers may read only their own parameters, locals declared in their own bodies, and module-scope uniforms. They cannot capture outer locals or read stage attributes, varyings, outputs, or built-ins such as `frag_coord()`/`gl_Position`; pass stage values as parameters. Stage `main` may read its stage declarations and its own locals. Helper parameters and return types cannot be arrays or samplers; module-scope sampler uniforms remain usable inside helpers. `break`/`continue` are rejected inside helpers and outside loops.
+- PPX internals live in `ppx/shaders_ppx_{ast,parse,check,emit}.ml` behind a thin `shaders_ppx.ml` entrypoint. Name validation is unified in `check_decl_name`/`check_local_name` (`shaders_ppx_check.ml`) and mirrors `Shader.check_name`'s full reserved set — `gl_`/`__` prefixes, GLSL+WGSL keywords, generated `_lN`/`_pN`/`_fN`, and the `_fn_` helper-emission prefix — so bad names are located PPX errors, not runtime `Invalid_argument`s.
 
 ## 3. Stage Rules (Enforced by Types, PPX, and the IR airlock)
 - `attribute`, `uniform`, and fragment `varying` inputs are **read-only**—never assign to them.
 - `discard` is valid **only** inside fragment shaders.
 - Every `varying` read in the fragment shader must match the exact name and type declared in the vertex shader — `Compile.pair` returns `Interface_mismatch` otherwise.
-- Names colliding with generated `_lN` (locals), `_pN` (params), `_fN` (for-vars), `gl_*`, `__*`, or GLSL/WGSL keywords are rejected.
+- Names colliding with generated `_lN` (locals), `_pN` (params), `_fN` (for-vars), the `_fn_` helper-emission prefix, `gl_*`, `__*`, or GLSL/WGSL keywords are rejected.
 
 ## 4. Compiling & Binding in Melange (WebGL2 / WebGPU)
 - `Compile.pair ~backend:GLSL_ES vs fs` for **WebGL2**; `Compile.pair ~backend:WGSL vs fs` for **WebGPU**. Default backend is `GLSL`.

@@ -1,7 +1,7 @@
 (test
  (name test_shaders)
  (modules test_shaders)
- (libraries shaders_of_ocaml alcotest qcheck)
+ (libraries shaders_of_ocaml shaders_of_ocaml.utils alcotest qcheck)
  (preprocess
   (pps shaders_of_ocaml.ppx)))
 
