@@ -223,6 +223,34 @@ let ppx_loops_fragment =
        } |}]
 ;;
 
+let ppx_swizzle_vertex =
+  [%shader.vertex
+    {| attribute position : vec3;
+       void {
+         vec4 p = vec4(position, 1.0);
+         p.xz = vec2(p.z, p.x);
+         p.y += 0.5;
+         gl_Position = p;
+       } |}]
+;;
+
+let ppx_swizzle_fragment =
+  [%shader.fragment
+    {| output o : vec4;
+       void {
+         vec3 c = vec3(0.2, 0.4, 0.6);
+         c.yx = c.xy;
+         c.z = 0.7;
+         c.xz -= vec2(0.1, 0.2);
+         c.rgb *= 0.5;
+         c.x++;
+         vec2 uv = vec2(c.x, c.y);
+         uv.yx = vec2(uv.y, uv.x - uv.x);
+         o.rgb = c;
+         o.a = 1.0;
+       } |}]
+;;
+
 let ppx_extended_vertex =
   [%shader.vertex
     {| attribute position : vec3;
@@ -770,6 +798,43 @@ let test_ppx_loops () =
   validate_glsl_program ~label:"ppx loops GLSL" glsl;
   validate_glsl_es_program ~label:"ppx loops GLSL ES" glsl_es;
   validate_wgsl_program ~label:"ppx loops WGSL" wgsl
+;;
+
+(* PPX swizzle writes: v.<mask> = e, v.<mask> op= e, and v.x++ lower to
+   temp-snapshot + whole-vector rebuilds (WGSL has no swizzle assignment).
+   Validated end-to-end by naga and glslangValidator. *)
+let test_ppx_swizzle_writes () =
+  let glsl =
+    compile_ok
+      ~label:"ppx swizzle GLSL"
+      ~backend:GLSL
+      ppx_swizzle_vertex
+      ppx_swizzle_fragment
+  in
+  let glsl_es =
+    compile_ok
+      ~label:"ppx swizzle GLSL ES"
+      ~backend:GLSL_ES
+      ppx_swizzle_vertex
+      ppx_swizzle_fragment
+  in
+  let wgsl =
+    compile_ok
+      ~label:"ppx swizzle WGSL"
+      ~backend:WGSL
+      ppx_swizzle_vertex
+      ppx_swizzle_fragment
+  in
+  Alcotest.(check bool)
+    "no native swizzle assignment emitted"
+    true
+    ((not (contains_sub wgsl.fragment ".yx ="))
+     && (not (contains_sub wgsl.fragment ".xz ="))
+     && (not (contains_sub glsl.fragment ".yx ="))
+     && not (contains_sub glsl.fragment ".xz ="));
+  validate_glsl_program ~label:"ppx swizzle GLSL" glsl;
+  validate_glsl_es_program ~label:"ppx swizzle GLSL ES" glsl_es;
+  validate_wgsl_program ~label:"ppx swizzle WGSL" wgsl
 ;;
 
 (* PPX ergonomics: local let bindings, unary minus, vec*vec / vec/vec,
@@ -1923,6 +1988,10 @@ let () =
             "for/while loops, break/continue, compound assigns"
             `Slow
             test_ppx_loops
+        ; Alcotest.test_case
+            "swizzle writes, compound swizzles, ++ on components"
+            `Slow
+            test_ppx_swizzle_writes
         ] )
     ; ( "backends"
       , [ Alcotest.test_case "WGSL produces non-empty output" `Quick test_wgsl_non_empty

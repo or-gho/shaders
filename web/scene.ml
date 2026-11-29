@@ -129,14 +129,16 @@ let fresnel_fragment_shader =
            smoothstep(0.0, 0.6, 1.0 - ndotv),
            clamp(u_rim_power, 1.0, 8.0))
            * (0.4 + 0.6 * sin(u_time));
-         frag_color = vec4(
+         vec3 col =
            v_color * mix(0.12, 0.25, 0.5 + 0.5 * sin(u_time))
            + v_color * ndotl
            + v_color * 0.5 * ndotl2
            + vec3(1.0, 0.9, 0.7) * (pow(ndoth1, 48.0) * 0.8)
            + vec3(0.5, 0.7, 1.0) * (pow(ndoth2, 32.0) * 0.5)
-           + v_color * rim,
-           1.0);
+           + v_color * rim;
+         frag_color.rgb = col;
+         frag_color.a = 1.0;
+         col.rgb *= 0.5;
        } |}]
 ;;
 

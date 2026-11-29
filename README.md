@@ -6,8 +6,8 @@ Instead of maintaining raw GLSL or WGSL strings that only fail at runtime, you d
 
 You can author shaders in two ways:
 
-1. **Typed Builder eDSL:** Call functions such as `Vertex.attribute`, `Fragment.output`, `E.mat4_mul_vec4`, and `S.assign`. Inputs (`attribute`, `uniform`, fragment `varying`) are read-only `'a expr` handles, while outputs and locals are writable `'a var` handles.
-2. **PPX Syntax (`[%shader.vertex]` / `[%shader.fragment]`):** Write clean shader syntax inside `{| ... |}`. The PPX parses and type-checks it at compile time with exact payload-relative line/column diagnostics.
+1. **Typed Builder eDSL:** Call functions such as `Vertex.Build.body`, `E.mat4_mul_vec4`, and `S.assign`. Inputs (`attribute`, `uniform`, fragment `varying`) are read-only `'a expr` handles, while outputs and locals are writable `'a var` handles. The `Vertex.Build` / `Fragment.Build` state monads add `let*`/`let+`/`return` sequencing, `S.Syntax` `let*`/`<--` statement syntax, scoped math modules (`E.F`, `E.V2`, `E.V3`, `E.V4`), and type-linked `'a varying` handles that carry a varying's name *and* type from the vertex stage to the fragment stage so they cannot drift.
+2. **PPX Syntax (`[%shader.vertex]` / `[%shader.fragment]`):** Write clean C-like shader syntax inside `{| ... |}` — local declarations, `for`/`while` loops with `break`/`continue`, compound assigns (`+=`, `-=`, `*=`, `/=`), `++`/`--`, helper functions, splats, and the full operator set. The PPX parses and type-checks it at compile time with exact payload-relative line/column diagnostics.
 
 Both forms lower to the exact same internal AST and emit identical `GLSL`, `GLSL_ES`, and `WGSL` code.
 
@@ -33,36 +33,66 @@ Both forms lower to the exact same internal AST and emit identical `GLSL`, `GLSL
 
 ## Example
 
-### 1. Builder eDSL
+### 1. Builder eDSL (`Vertex.Build` / `Fragment.Build`)
+
+The monadic builders hide builder threading behind `let*`/`return`, and the
+vertex's `'a varying` handle is consumed directly by the fragment — the
+varying name and type cannot drift between stages.
 
 ```ocaml
 open Shaders_of_ocaml
 
-let vertex_shader =
-  let vb = Vertex.create () in
-  let vb, position = Vertex.attribute "position" Ty.vec3 vb in
-  let vb, color    = Vertex.attribute "color" Ty.vec3 vb in
-  let vb, mvp      = Vertex.uniform "mvp" Ty.mat4 vb in
-  let vb, v_color  = Vertex.varying "v_color" Ty.vec3 vb in
-  Vertex.body vb (fun gl_position ->
-    [ S.assign v_color color
-    ; S.assign gl_position
-        (E.mat4_mul_vec4 mvp
-           (E.vec4_of_vec3 position (E.float 1.0)))
-    ])
+type vertex_env =
+  { v_pos : vec3 expr
+  ; v_color : vec3 expr
+  ; v_mvp : mat4 expr
+  ; v_v_color : vec3 varying
+  }
 
-let fragment_shader =
-  let fb = Fragment.create () in
-  let fb, v_color    = Fragment.varying "v_color" Ty.vec3 fb in
-  let fb, frag_color = Fragment.output "frag_color" Ty.vec4 fb in
-  Fragment.body fb
-    [ S.assign frag_color (E.vec4_of_vec3 v_color (E.float 1.0)) ]
+type fragment_env =
+  { f_color : vec3 expr
+  ; f_out : vec4 var
+  }
+
+let vertex_env, vertex_shader =
+  Vertex.Build.body
+    Vertex.Build.(
+      let* pos = attribute "position" Ty.vec3 in
+      let* color = attribute "color" Ty.vec3 in
+      let* mvp = uniform "mvp" Ty.mat4 in
+      let* v_color = varying "v_color" Ty.vec3 in
+      return
+        { v_pos = pos; v_color = color; v_mvp = mvp; v_v_color = v_color })
+    (fun env glpos ->
+       let open Vertex.Build in
+       [ env.v_v_color <-- env.v_color
+       ; S.assign glpos
+           (E.mat4_mul_vec4 env.v_mvp
+              (E.vec4_of_vec3 env.v_pos (E.float 1.0))) ])
+
+let _, fragment_shader =
+  Fragment.Build.body
+    Fragment.Build.(
+      let* v_color = varying vertex_env.v_v_color in
+      let* out = output "frag_color" Ty.vec4 in
+      return { f_color = v_color; f_out = out })
+    (fun { f_color; f_out } ->
+       let open S.Syntax in
+       let open E.V3 in
+       let* shade = mix f_color (splat (E.float 0.0)) (E.float 0.5) in
+       [ f_out <-- E.vec4_of_vec3 shade (E.float 1.0) ])
 
 let compiled =
   match Compile.pair ~backend:WGSL vertex_shader fragment_shader with
   | Ok program -> program
   | Error err -> failwith (string_of_error err)
 ```
+
+`Vertex.Build.body` / `Fragment.Build.body` return `env * shader`, so the
+fragment reuses the vertex's exact varying handle. The tuple-threading API
+(`Vertex.create` / `Vertex.attribute` / `S.assign`) remains available and is
+what the PPX lowers to; note that `Build` shaders pair with each other but
+not with tuple-API shaders (a compile-time phantom-type distinction).
 
 ### 2. PPX Form
 
@@ -81,16 +111,38 @@ let vertex_shader =
 let fragment_shader =
   [%shader.fragment
     {| varying v_color    : vec3;
-       output  frag_color : vec4;
+       uniform u_time      : float;
+       float pulse(float t) { return 0.8 + 0.2 * sin(t); }
        void {
-         frag_color = vec4(v_color, 1.0);
+         vec3 tint = vec3(1.0) * pulse(u_time);
+         for (int i = 0; i < 2; i++) {
+           tint += v_color * 0.05;
+         }
+         frag_color = vec4(tint, 1.0);
        } |}]
 ```
+
+The PPX supports C-like bodies: type-first locals (`vec3 tint = ...`),
+reassignment, compound assigns (`+=`, `-=`, `*=`, `/=`), `++`/`--`,
+`for`/`while` loops with `break`/`continue`, `if`/`else`, `discard`,
+top-level helper functions with `return`, vector splats (`vec3(s)`),
+swizzles, and the full arithmetic/comparison/logical operator set.
+Canonical counted loops (`for (int i = a; i < b; i++)`, also `<=`/`>`/`>=`
+and `i += 1`) emit native `for` statements; all other forms lower to
+`while` with correct `continue` semantics.
 
 Switch targets simply by changing `~backend`:
 - `~backend:GLSL` — Desktop OpenGL 3.30 (`#version 330 core`)
 - `~backend:GLSL_ES` — WebGL2 / OpenGL ES 3.00 (`#version 300 es` + precision qualifiers)
 - `~backend:WGSL` — WebGPU (`@vertex` / `@fragment` WGSL with `@group`/`@binding` layouts)
+
+`Compile.pair` returns a `program` record with the emitted sources plus typed
+host reflection: `program.vertex` / `program.fragment` (GLSL or WGSL text),
+`program.attributes` (vertex attribute locations), `program.uniforms`
+(per-uniform name, type, and stages), and `program.bindings` — the single
+source of truth for each uniform's WGSL `@group`/`@binding` layout
+(`resource_group`, `resource_binding`, and `resource_sampler_binding` for
+sampler/texture pairs) that host bind-group setup consumes directly.
 
 ---
 
@@ -127,7 +179,7 @@ dune exec shaders_of_ocaml  # Run the interactive OpenGL 3.3 demo
 
 ### Browser WebGL2 / WebGPU Testbed
 
-The Melange app in `web/` provides selectable color-cube, Blinn-Phong, and derivative-grid scenes, with each shader authored using `[%shader.vertex]` / `[%shader.fragment]`. The Playwright check exercises both the GLSL ES WebGL2 path and the WGSL WebGPU path:
+The Melange app in `web/` provides selectable color-cube, Blinn-Phong, derivative-grid, Fresnel, and textured scenes. Most shaders use `[%shader.vertex]` / `[%shader.fragment]` (including PPX helpers, loops, and compound assigns), while the textured scene dogfoods the pure-OCaml `Vertex.Build` / `Fragment.Build` API with type-linked varyings and `S.Syntax`. The Playwright check exercises both the GLSL ES WebGL2 path and the WGSL WebGPU path:
 
 ```sh
 npm install
@@ -152,10 +204,12 @@ To use the PPX in your own Dune project:
 
 ## Known DSL / PPX Limitations
 
-Discovered while authoring the Fresnel multi-light scene (`web/scene.ml`):
+Remaining gaps discovered while authoring the web scenes:
 
-- **Helper functions cannot read stage inputs:** Varyings, attributes, fragment outputs, `frag_coord()`, and `gl_Position` are `main`-scope only; helpers must receive them as parameters. Uniforms, parameters, locals, and builtins are allowed inside helpers.
-- **No loops:** `for`/`while` are not supported in `[%shader.*]` bodies; repeated work must be unrolled or expressed with `step`/`smoothstep` math.
+- **Helper functions cannot read stage inputs:** Varyings, attributes, fragment outputs, `frag_coord()`, and `gl_Position` are `main`-scope only; helpers must receive them as parameters. Uniforms, parameters, locals, and builtins are allowed inside helpers. `break`/`continue` are likewise rejected inside helpers (GLSL forbids them in functions).
+- **Swizzle writes are unsupported:** `v.xy = ...` is not expressible; assign whole vectors or use component constructors.
+- **No structs or fixed-size arrays:** Multi-light lists and skeletal palettes must be unrolled or passed as wide vectors; `T[N]` arrays and user-defined records are not in the IR.
+- **`for` headers require a declaration:** `for (i = 0; ...)` on an existing variable is rejected — write `for (int i = 0; ...)`.
 - **Sampler types:** The PPX recognizes only `sampler2D`; `samplerCube`, `sampler3D`, and shadow samplers require the builder API.
 - **Matrix vertex attributes are GLSL-only:** WGSL entry points accept only scalar/vector inputs, so `mat2`/`mat3`/`mat4` attributes cannot be used with the WGSL backend (they would need column-vector decomposition). Locations are still assigned consistently for GLSL and reflection.
 - **WGSL uniform packing:** `struct Uniforms` relies on natural WGSL member alignment (vec3 → 16-byte align/12-byte size, f32 → 4/4, mat4x4 → 16/64). Host code packing uniform buffers must replicate these offsets exactly — see `wgsl_member_layout` in `web/webgpu.ml`.
@@ -176,17 +230,20 @@ Discovered while authoring the Fresnel multi-light scene (`web/scene.ml`):
 ### Phase 1: Complete Language Expressiveness
 - [x] **User-Defined Helper Functions (`Fn`):** Top-level `retType name(params) { ... }` / `void name(...) { ... }` definitions in `[%shader.*]` bodies with `return expr;`/`return;`, plus typed `Fn.def0`–`Fn.def4` (`_block`/`_void`) builders in the eDSL. Helpers are emitted before `main` (GLSL prototypes, WGSL/GLSL definitions) and may call each other and read uniforms.
 - [x] **PPX Ergonomics:** Local bindings (`vec3 N = ...;`), reassignment, scoped shadowing, unary `-`/`!`, component-wise `vec * vec`/`vec / vec`, `vec / scalar` and `scalar / vec`, vector splats (`vec3(s)`, `vec3(v2, f)`), and the full comparison (`<`, `<=`, `>`, `>=`, `==`, `!=`) and logical (`&&`, `||`, `!`) operator set inside `[%shader.*]` bodies.
-- [ ] **PPX Loops:** `for`/`while` loops inside `[%shader.*]` bodies.
+- [x] **PPX Loops & Compound Assigns:** `for`/`while` loops with `break`/`continue` (canonical counted `for` lowers to native `Stmt.For`, general forms to `while` with step-preserving `continue` rewrite), `++`/`--` on int/float, and `+=`/`-=`/`*=`/`/=` desugared through the typed `EBinop` table.
+- [x] **Scoped Math Modules (`E.F`, `E.V2`, `E.V3`, `E.V4`):** GLSL-like `+ - * / ~-` operators (plus vec `*.`/`/.` scalar scaling) and per-domain `min`/`max`/`clamp`/`mix`/`splat`/`dot`/`normalize`/`length` — `cross` for `V3`, `abs`/`floor`/`fract`/`smoothstep` for `F` — including component-wise vector `min`/`max`/`clamp`/`mix` (12 new IR constructors).
+- [x] **Monadic Stage Builders & Type-Linked Varyings:** `Vertex.Build` / `Fragment.Build` state monads (`let*`/`let+`/`return`), `S.Syntax` `let*`/`let+`/`>>=`/`<--`/`!.`, `'a varying` handles shared between stages so varying name+type cannot drift, and `Vertex.Build.( <-- )` writes.
 - [ ] **Additional Built-In Stage Inputs:** Expose `gl_VertexID`, `gl_InstanceID`, and `gl_FrontFacing`.
 - [ ] **Custom Structs & Fixed-Size Arrays:** User-defined record structs and `T[N]` arrays for multi-light loops and skeletal skinning.
+- [ ] **Swizzle Writes & Assign-Form `for`:** `v.xy = ...` targets and `for (i = 0; ...)` headers on existing variables.
 
 ### Phase 2: Modern GPU Resource & Memory Model
 - [x] **Host Interface Reflection on `program`:** Return typed attribute locations and uniform stage/type records; the WebGL2 harness validates active GPU types and resolves bindings from metadata.
-- [ ] **Explicit WGSL Resource Layout Metadata:** Expose `@group`/`@binding` and uniform-buffer member offsets for general-purpose WebGPU binding.
+- [x] **Explicit WGSL Resource Layout Metadata:** `program.bindings` exposes each uniform's `@group`/`@binding` (plus `resource_sampler_binding` for texture/sampler pairs) computed once by the compiler and shared by WGSL emission and host bind-group setup.
 - [ ] **Uniform Buffers (UBOs) & Storage Buffers (SSBOs):** Shared per-frame camera/scene blocks with automatic `std140`/`std430` memory layout alignment.
 - [ ] **Compute Shaders (`Compute` Stage):** `@compute @workgroup_size(...)`, read/write storage buffers, barriers, and atomics for particle simulations and post-processing.
 
 ### Phase 3: Engine Architecture & Ecosystem
 - [ ] **Composable Material Mixins:** Type-safe shader chunks/functors that compose lighting, shadows, and post-processing without fragile `#ifdef` macro spaghetti.
-- [ ] **Optional Ergonomic Syntax (`E.Infix` / `let*`):** Opt-in infix math operators and binding syntax for hand-written builder shaders.
+- [x] **Ergonomic Binding Syntax:** `S.Syntax` (`let*`/`let+`/`>>=`/`<--`/`!.`) for builder bodies and scoped `E.F`/`E.V2`/`E.V3`/`E.V4` math modules shipped in `v0.2`; opt-in infix operators remain a possible future nicety.
 - [ ] **Source Maps & Cookbook:** `#line` directives mapping GPU compiler errors back to `.ml` lines, plus `odoc` examples for PBR, shadow mapping, and post-processing.

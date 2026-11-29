@@ -438,3 +438,78 @@ Compound assigns keep strict literal typing (float += int literal fails).
                                                          ^
   Error: shader: unsupported operator + on these types
   [2]
+
+Swizzle writes with duplicate components are rejected (illegal in GLSL
+and WGSL).
+
+  $ cat > c37.ml <<'EOF'
+  > let _ = [%shader.fragment {| output o : vec4; void { vec3 c = vec3(0.0); c.xx = vec2(1.0,2.0); o = vec4(0.0); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c37.ml
+  File "c37.ml", line 1, characters 73-74:
+  1 | let _ = [%shader.fragment {| output o : vec4; void { vec3 c = vec3(0.0); c.xx = vec2(1.0,2.0); o = vec4(0.0); } |}];;
+                                                                               ^
+  Error: shader: swizzle .xx writes the same component twice
+  [2]
+
+Swizzle writes to attributes are rejected.
+
+  $ cat > c38.ml <<'EOF'
+  > let _ = [%shader.vertex {| attribute a : vec3; void { a.x = 1.0; gl_Position = vec4(0.0); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c38.ml
+  File "c38.ml", line 1, characters 54-55:
+  1 | let _ = [%shader.vertex {| attribute a : vec3; void { a.x = 1.0; gl_Position = vec4(0.0); } |}];;
+                                                            ^
+  Error: shader: cannot assign to attribute "a"
+  [2]
+
+Swizzle writes to fragment varyings are rejected.
+
+  $ cat > c39.ml <<'EOF'
+  > let _ = [%shader.fragment {| varying v : vec3; output o : vec4; void { v.z = 1.0; o = vec4(0.0); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c39.ml
+  File "c39.ml", line 1, characters 71-72:
+  1 | let _ = [%shader.fragment {| varying v : vec3; output o : vec4; void { v.z = 1.0; o = vec4(0.0); } |}];;
+                                                                             ^
+  Error: shader: cannot assign to fragment varying "v"
+  [2]
+
+Swizzle components outside the vector width are rejected.
+
+  $ cat > c40.ml <<'EOF'
+  > let _ = [%shader.fragment {| output o : vec4; void { vec3 c = vec3(0.0); c.w = 1.0; o = vec4(0.0); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c40.ml
+  File "c40.ml", line 1, characters 73-74:
+  1 | let _ = [%shader.fragment {| output o : vec4; void { vec3 c = vec3(0.0); c.w = 1.0; o = vec4(0.0); } |}];;
+                                                                               ^
+  Error: shader: .w is out of range for vec3
+  [2]
+
+Scalar compound assigns on multi-component swizzles are rejected
+(vec + float is not a GLSL operator; only * and / allow scalars).
+
+  $ cat > c41.ml <<'EOF'
+  > let _ = [%shader.fragment {| output o : vec4; void { vec3 c = vec3(0.0); c.xy += 1.0; o = vec4(0.0); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c41.ml
+  File "c41.ml", line 1, characters 73-74:
+  1 | let _ = [%shader.fragment {| output o : vec4; void { vec3 c = vec3(0.0); c.xy += 1.0; o = vec4(0.0); } |}];;
+                                                                               ^
+  Error: shader: swizzle .xy += has incompatible operand type float
+  [2]
+
+Swizzle writes to stage globals inside helper functions are rejected.
+
+  $ cat > c42.ml <<'EOF'
+  > let _ = [%shader.vertex {| varying v : vec3; attribute position : vec3; void bump() { v.y = 1.0; } void { bump(); v = vec3(0.0); gl_Position = vec4(0.0); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c42.ml
+  File "c42.ml", line 1, characters 86-87:
+  1 | let _ = [%shader.vertex {| varying v : vec3; attribute position : vec3; void bump() { v.y = 1.0; } void { bump(); v = vec3(0.0); gl_Position = vec4(0.0); } |}];;
+                                                                                            ^
+  Error: shader: cannot assign to "v" inside a helper function; pass it as a
+         parameter
+  [2]

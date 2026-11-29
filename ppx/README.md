@@ -17,6 +17,9 @@ Top-level helper functions may be defined before the `void { ... }` body: `retTy
 - Identifiers must adhere to naming rules and must not collide with GLSL reserved keywords; collisions raise compile-time PPX errors.
 - Read-only bindings cannot be mutated: assignments to uniforms, vertex attributes, or fragment varyings trigger compile errors.
 - Vertex shaders are required to assign a value to `gl_Position`.
+- `for` headers must declare the loop variable (`for (int i = 0; ...)`); assign-form headers, `do-while`, and `switch` are not supported.
+- Compound assigns reuse the typed `EBinop` table and stay strict: `x += 1` fails on a `float` (write `1.0`), and matrix compound ops are unsupported.
+- `break`/`continue` are only valid directly inside `for`/`while` bodies — not inside helper functions.
 
 ## Side Effects
 - None at runtime. During the build phase, macro expansion generates OCaml AST expressions or raises `Location.raise_errorf` compile-time exceptions on syntax or semantic errors.

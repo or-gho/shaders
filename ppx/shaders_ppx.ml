@@ -51,6 +51,8 @@ type stmt =
   | SBreak of Location.t
   | SContinue of Location.t
   | SStep of Location.t * string * int
+  | SSwizzleAssign of Location.t * string * string * expr
+  | SSwizzleCompound of Location.t * string * string * string * expr
 
 type fndef =
   { f_name : string
@@ -701,6 +703,7 @@ and parse_stmt st =
        let args = parse_args st in
        expect st TSemi ";";
        SCallStmt (loc, name, args)
+     | { tok = TDot; _ } -> parse_swizzle_stmt st loc name
      | { tok = TPlusPlus; _ } ->
        ignore (next st);
        ignore (next st);
@@ -744,6 +747,52 @@ and parse_assign st =
   let e = parse_expr st in
   expect st TSemi ";";
   SAssign (loc, name, e)
+
+(* [name.mask] on the left of an assignment: [v.xy = e], [v.x += e],
+   [v.z--].  The mask is a single identifier ([xy], [rgb], [w], ...). *)
+and parse_swizzle_stmt st loc name =
+  ignore (next st);
+  ignore (next st);
+  let mask, _ = parse_ident st in
+  match peek st with
+  | { tok = TEq; _ } ->
+    ignore (next st);
+    let e = parse_expr st in
+    expect st TSemi ";";
+    SSwizzleAssign (loc, name, mask, e)
+  | { tok = TPlusEq; _ } ->
+    ignore (next st);
+    let e = parse_expr st in
+    expect st TSemi ";";
+    SSwizzleCompound (loc, name, mask, "+", e)
+  | { tok = TMinusEq; _ } ->
+    ignore (next st);
+    let e = parse_expr st in
+    expect st TSemi ";";
+    SSwizzleCompound (loc, name, mask, "-", e)
+  | { tok = TStarEq; _ } ->
+    ignore (next st);
+    let e = parse_expr st in
+    expect st TSemi ";";
+    SSwizzleCompound (loc, name, mask, "*", e)
+  | { tok = TSlashEq; _ } ->
+    ignore (next st);
+    let e = parse_expr st in
+    expect st TSemi ";";
+    SSwizzleCompound (loc, name, mask, "/", e)
+  | { tok = TPlusPlus; _ } ->
+    ignore (next st);
+    expect st TSemi ";";
+    SSwizzleCompound (loc, name, mask, "+", EFloat 1.0)
+  | { tok = TMinusMinus; _ } ->
+    ignore (next st);
+    expect st TSemi ";";
+    SSwizzleCompound (loc, name, mask, "-", EFloat 1.0)
+  | { loc = tloc } ->
+    raise_err
+      tloc
+      "shader: expected '=', '+=', '-=', '*=', '/=', '++' or '--' after .%s"
+      mask
 
 and parse_for st loc =
   expect st TLParen "(";
@@ -878,6 +927,8 @@ let parse_payload kind loc s =
   let rec assigns_frag_color = function
     | [] -> false
     | SAssign (_, "frag_color", _) :: _ -> true
+    | SSwizzleAssign (_, "frag_color", _, _) :: _ -> true
+    | SSwizzleCompound (_, "frag_color", _, _, _) :: _ -> true
     | SIf (_, _, then_body, else_body) :: rest ->
       assigns_frag_color then_body
       || assigns_frag_color else_body
@@ -1421,7 +1472,7 @@ let emit_decls loc kind decls handles initial_acc body_emit =
 (* Resolve an assignment target to (type, assign-expr, read-expr).
    Mirrors the EVar rules: locals are OCaml-bound vars, canonical for-vars
    are raw [(ty, name)] refs, and writable decls are stage vars. *)
-let resolve_assign_target kind tbl handles locals position_handle loc name =
+let resolve_assign_target kind tbl handles locals position_handle ~in_helper loc name =
   match find_local locals name with
   | Some (LParam _) -> raise_err loc "shader: cannot assign to parameter %S" name
   | Some (LLocal (_, l_ty, handle)) ->
@@ -1440,6 +1491,12 @@ let resolve_assign_target kind tbl handles locals position_handle loc name =
           raise_err loc "shader: cannot assign to fragment varying %S" name
         | DVarying, `Vertex -> ()
         | DOutput, _ -> ());
+       if in_helper
+       then
+         raise_err
+           loc
+           "shader: cannot assign to %S inside a helper function; pass it as a parameter"
+           name;
        let h =
          if name = "gl_Position" then position_handle else Hashtbl.find handles name
        in
@@ -1482,7 +1539,15 @@ let rec emit_stmt
   = function
   | SAssign (assign_loc, lhs_name, rhs) ->
     let target_ty, lhs, _ =
-      resolve_assign_target kind tbl handles locals position_handle assign_loc lhs_name
+      resolve_assign_target
+        kind
+        tbl
+        handles
+        locals
+        position_handle
+        ~in_helper
+        assign_loc
+        lhs_name
     in
     let rhs_ty, rhs_e =
       type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl rhs
@@ -1628,6 +1693,8 @@ let rec emit_stmt
     in
     e_apply (e_fun "S.for_") [ e_mkvar loc Int sname; init_e; stop_e; body_e ]
   | SForGen _ -> invalid_arg "emit_stmt: general for-loops are handled by emit_seq"
+  | SSwizzleAssign _ | SSwizzleCompound _ ->
+    invalid_arg "emit_stmt: swizzle writes are handled by emit_seq"
   | SBreak loc ->
     if not in_loop then raise_err loc "shader: break is only valid inside a loop";
     e_fun "S.break_"
@@ -1636,7 +1703,7 @@ let rec emit_stmt
     e_fun "S.continue_"
   | SStep (loc, name, delta) ->
     let target_ty, lhs, read_e =
-      resolve_assign_target kind tbl handles locals position_handle loc name
+      resolve_assign_target kind tbl handles locals position_handle ~in_helper loc name
     in
     let lit_e, fn =
       match target_ty, delta > 0 with
@@ -1673,7 +1740,8 @@ and emit_seq
   =
   let rec take acc = function
     | [] -> List.rev acc, []
-    | (SLocal _ :: _ | SForGen _ :: _) as rest -> List.rev acc, rest
+    | (SLocal _ :: _ | SForGen _ :: _ | SSwizzleAssign _ :: _ | SSwizzleCompound _ :: _)
+      as rest -> List.rev acc, rest
     | s :: rest ->
       take
         (emit_stmt
@@ -1836,7 +1904,242 @@ and emit_seq
       [ Ast_builder.Default.elist ~loc:Location.none prefix
       ; e_apply (e_fun "List.append") [ loop_e; tail_e ]
       ]
+  | SSwizzleAssign (loc, name, mask, rhs) :: tail ->
+    e_apply
+      (e_fun "List.append")
+      [ Ast_builder.Default.elist ~loc:Location.none prefix
+      ; emit_swizzle_write
+          kind
+          tbl
+          handles
+          locals
+          position_handle
+          ~declared
+          new_handle
+          ~fntbl
+          ~in_helper
+          ~fn_ret
+          ~in_loop
+          ~new_for_name
+          loc
+          name
+          mask
+          None
+          rhs
+          tail
+      ]
+  | SSwizzleCompound (loc, name, mask, op, rhs) :: tail ->
+    e_apply
+      (e_fun "List.append")
+      [ Ast_builder.Default.elist ~loc:Location.none prefix
+      ; emit_swizzle_write
+          kind
+          tbl
+          handles
+          locals
+          position_handle
+          ~declared
+          new_handle
+          ~fntbl
+          ~in_helper
+          ~fn_ret
+          ~in_loop
+          ~new_for_name
+          loc
+          name
+          mask
+          (Some op)
+          rhs
+          tail
+      ]
   | _ :: _ -> invalid_arg "emit_seq: internal error"
+
+and emit_swizzle_write
+      kind
+      tbl
+      handles
+      locals
+      position_handle
+      ~declared
+      new_handle
+      ~fntbl
+      ~in_helper
+      ~fn_ret
+      ~in_loop
+      ~new_for_name
+      loc
+      name
+      mask
+      compound
+      rhs
+      tail
+  =
+  (* [v.<mask> = e] / [v.<mask> op= e] cannot be emitted natively: WGSL
+     forbids swizzle assignment.  Lower to a whole-vector rebuild —
+     [vecK _t = e; v = vecN(...)] — which is valid on every backend and
+     snapshots the RHS so aliasing ([v.yx = v.xy]) cannot clobber. *)
+  let target_ty, lhs_e, read_e =
+    resolve_assign_target kind tbl handles locals position_handle ~in_helper loc name
+  in
+  let width =
+    match target_ty with
+    | Vec2 -> 2
+    | Vec3 -> 3
+    | Vec4 -> 4
+    | _ ->
+      raise_err
+        loc
+        "shader: swizzle assignment requires vec2/vec3/vec4, got %s"
+        (ty_name target_ty)
+  in
+  let index_of = function
+    | 'x' | 'r' -> Some 0
+    | 'y' | 'g' -> Some 1
+    | 'z' | 'b' -> Some 2
+    | 'w' | 'a' -> Some 3
+    | _ -> None
+  in
+  let indices =
+    Array.init (String.length mask) (fun i ->
+      match index_of mask.[i] with
+      | Some idx when idx < width -> idx
+      | Some _ ->
+        raise_err loc "shader: .%c is out of range for %s" mask.[i] (ty_name target_ty)
+      | None -> raise_err loc "shader: invalid swizzle component .%c" mask.[i])
+  in
+  let sorted = Array.to_list indices |> List.sort compare in
+  if sorted <> List.sort_uniq compare sorted
+  then raise_err loc "shader: swizzle .%s writes the same component twice" mask;
+  let k = Array.length indices in
+  let rhs_ty, rhs_e =
+    type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl rhs
+  in
+  let rhs_vec_ty =
+    match k with
+    | 2 -> Vec2
+    | 3 -> Vec3
+    | _ -> Vec4
+  in
+  let rhs_ok =
+    match compound with
+    | None -> rhs_ty = if k = 1 then Float else rhs_vec_ty
+    | Some op -> rhs_ty = rhs_vec_ty || (rhs_ty = Float && (k = 1 || op = "*" || op = "/"))
+  in
+  if not rhs_ok
+  then
+    raise_err
+      loc
+      "shader: swizzle .%s %s has incompatible operand type %s"
+      mask
+      (match compound with
+       | None -> "="
+       | Some op -> op ^ "=")
+      (ty_name rhs_ty);
+  let tail_e =
+    emit_seq
+      kind
+      tbl
+      handles
+      locals
+      position_handle
+      ~declared
+      new_handle
+      ~fntbl
+      ~in_helper
+      ~fn_ret
+      ~in_loop
+      ~new_for_name
+      tail
+  in
+  (* A mask covering every component in order is a plain whole-vector
+     assignment; for compound forms reuse the EBinop table so type errors
+     match ordinary vector compound assigns. *)
+  if Array.to_list indices = List.init width (fun i -> i)
+  then (
+    let assign_e =
+      match compound with
+      | None -> e_apply (e_fun "S.assign") [ lhs_e; rhs_e ]
+      | Some op ->
+        let _, combo_e =
+          type_expr
+            ~handles
+            ~locals
+            ~position_handle
+            ~kind
+            ~fntbl
+            ~in_helper
+            tbl
+            (EBinop (loc, op, EVar (loc, name), rhs))
+        in
+        e_apply (e_fun "S.assign") [ lhs_e; combo_e ]
+    in
+    e_apply (e_fun "List.append") [ Ast_builder.Default.elist ~loc [ assign_e ]; tail_e ])
+  else (
+    let rh = new_handle () in
+    let rh_pat = Ast_builder.Default.pvar ~loc rh in
+    let rh_e = Ast_builder.Default.evar ~loc rh in
+    let rh_read = e_apply (e_fun "S.read") [ rh_e ] in
+    let swz_fn w i =
+      match w, i with
+      | 2, 0 -> "E.v2x"
+      | 2, _ -> "E.v2y"
+      | 3, 0 -> "E.v3x"
+      | 3, 1 -> "E.v3y"
+      | 3, _ -> "E.v3z"
+      | _, 0 -> "E.v4x"
+      | _, 1 -> "E.v4y"
+      | _, 2 -> "E.v4z"
+      | _ -> "E.v4w"
+    in
+    let comp_read src_w src_e i = e_apply (e_fun (swz_fn src_w i)) [ src_e ] in
+    let rhs_comp i =
+      match rhs_ty with
+      | Float -> rh_read
+      | _ -> comp_read k rh_read i
+    in
+    let v_comp c = comp_read width read_e c in
+    let op_fn = function
+      | "+" -> "E.add_f"
+      | "-" -> "E.sub_f"
+      | "*" -> "E.mul_f"
+      | _ -> "E.div_f"
+    in
+    (* pos_of_comp.(c) = position of component [c] in the mask, or -1. *)
+    let pos_of_comp = Array.make width (-1) in
+    Array.iteri (fun i c -> pos_of_comp.(c) <- i) indices;
+    let args =
+      Array.to_list
+        (Array.init width (fun c ->
+           match pos_of_comp.(c) with
+           | -1 -> v_comp c
+           | i ->
+             let rv = rhs_comp i in
+             (match compound with
+              | None -> rv
+              | Some op -> e_apply (e_fun (op_fn op)) [ v_comp c; rv ])))
+    in
+    let vec_e =
+      e_apply
+        (e_fun
+           (match width with
+            | 2 -> "E.vec2"
+            | 3 -> "E.vec3"
+            | _ -> "E.vec4"))
+        args
+    in
+    let assign_e = e_apply (e_fun "S.assign") [ lhs_e; vec_e ] in
+    e_apply
+      (e_fun "S.var")
+      [ rhs_e
+      ; Ast_builder.Default.pexp_fun
+          ~loc
+          Nolabel
+          None
+          rh_pat
+          (e_apply
+             (e_fun "List.append")
+             [ Ast_builder.Default.elist ~loc [ assign_e ]; tail_e ])
+      ])
 ;;
 
 (* Emit one helper function definition as an S.fn_def statement. *)
