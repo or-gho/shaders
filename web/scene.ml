@@ -140,23 +140,51 @@ let fresnel_fragment_shader =
        } |}]
 ;;
 
-let textured_vertex_shader =
-  [%shader.vertex
-    {| attribute position : vec3;
-       attribute texcoord : vec2;
-       uniform mvp : mat4;
-       varying uv : vec2;
-       void {
-         uv = texcoord;
-         gl_Position = mvp * vec4(position, 1.0);
-       } |}]
+(* Textured scene — pure-OCaml eDSL: Vertex.Build/Fragment.Build with
+   let*/return, a type-linked 'a varying handle shared across stages,
+   S.Syntax let*/<--, and scoped math operators (E.V4 / E.F). *)
+type textured_varying_env =
+  { tv_pos : vec3 expr
+  ; tv_texcoord : vec2 expr
+  ; tv_mvp : mat4 expr
+  ; tv_v_uv : vec2 varying
+  }
+
+type textured_frag_env =
+  { tf_uv : vec2 expr
+  ; tf_tex : sampler2d expr
+  ; tf_time : float_s expr
+  ; tf_out : vec4 var
+  }
+
+let textured_varying_env, textured_vertex_shader =
+  Vertex.Build.body
+    Vertex.Build.(
+      let* pos = attribute "position" Ty.vec3 in
+      let* texcoord = attribute "texcoord" Ty.vec2 in
+      let* mvp = uniform "mvp" Ty.mat4 in
+      let* v_uv = varying "uv" Ty.vec2 in
+      return { tv_pos = pos; tv_texcoord = texcoord; tv_mvp = mvp; tv_v_uv = v_uv })
+    (fun { tv_pos = pos; tv_texcoord = tc; tv_mvp = mvp; tv_v_uv = v_uv } glpos ->
+       let open Vertex.Build in
+       [ v_uv <-- tc
+       ; S.assign glpos (E.mat4_mul_vec4 mvp (E.vec4_of_vec3 pos (E.float 1.0)))
+       ])
 ;;
 
-let textured_fragment_shader =
-  [%shader.fragment
-    {| varying uv : vec2;
-       uniform tex : sampler2D;
-       void { frag_color = texture(tex, uv); } |}]
+let _, textured_fragment_shader =
+  Fragment.Build.body
+    Fragment.Build.(
+      let* uv = varying textured_varying_env.tv_v_uv in
+      let* tex = uniform "tex" Ty.sampler2d in
+      let* time = uniform "u_time" Ty.float in
+      let* out = output "frag_color" Ty.vec4 in
+      return { tf_uv = uv; tf_tex = tex; tf_time = time; tf_out = out })
+    (fun { tf_uv = uv; tf_tex = tex; tf_time = time; tf_out = out } ->
+       let open S.Syntax in
+       let open E.V4 in
+       let* c = E.texture2d tex uv in
+       [ (out <-- c *. E.F.(E.float 0.85 + (E.float 0.15 * E.sin time))) ])
 ;;
 
 let procedural_fragment_shader =
