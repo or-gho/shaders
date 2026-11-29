@@ -183,6 +183,46 @@ let ppx_fragment =
        } |}]
 ;;
 
+let ppx_loops_fragment =
+  [%shader.fragment
+    {| output o : vec4;
+       void {
+         float acc = 0.0;
+         vec3 tint = vec3(1.0, 1.0, 1.0);
+         for (int i = 0; i < 4; i++) {
+           acc += float(i);
+           if (i == 2) { continue; }
+           acc += 0.5;
+         }
+         for (int m = 0; m <= 2; m++) {
+           acc += 0.25;
+         }
+         int k = 10;
+         while (k > 0) {
+           k -= 3;
+           if (k == 4) { break; }
+           acc += 1.0;
+         }
+         for (int j = 10; j > 0; j -= 3) {
+           if (j == 7) { continue; }
+           acc += float(j) * 0.1;
+           if (acc > 50.0) { break; }
+         }
+         for (float f = 0.0; f < 2.0; f += 0.5) {
+           acc += f;
+         }
+         for (int a = 0; a < 2; a++) {
+           for (int b = 0; b < 3; b++) {
+             if (b == 1) { break; }
+             acc += 0.1;
+           }
+         }
+         tint *= 0.5;
+         tint /= 2.0;
+         o = vec4(acc * tint.x, tint.y, tint.z, 1.0);
+       } |}]
+;;
+
 let ppx_extended_vertex =
   [%shader.vertex
     {| attribute position : vec3;
@@ -705,6 +745,31 @@ let test_ppx_extended_syntax () =
   validate_wgsl_program ~label:"extended PPX syntax" wgsl;
   validate_glsl_es_program ~label:"PPX rg swizzle" rg;
   validate_wgsl_program ~label:"PPX discard" discard
+;;
+
+(* PPX loops: canonical/general for, while, break/continue, compound
+   assigns, ++/-- — validated end-to-end by naga and glslangValidator. *)
+let test_ppx_loops () =
+  let glsl =
+    compile_ok ~label:"ppx loops GLSL" ~backend:GLSL trivial_vertex ppx_loops_fragment
+  in
+  let glsl_es =
+    compile_ok
+      ~label:"ppx loops GLSL ES"
+      ~backend:GLSL_ES
+      trivial_vertex
+      ppx_loops_fragment
+  in
+  let wgsl =
+    compile_ok ~label:"ppx loops WGSL" ~backend:WGSL trivial_vertex ppx_loops_fragment
+  in
+  Alcotest.(check bool) "canonical for emitted" true (contains_sub glsl.fragment "for (");
+  Alcotest.(check bool) "while emitted" true (contains_sub wgsl.fragment "while");
+  Alcotest.(check bool) "break emitted" true (contains_sub wgsl.fragment "break");
+  Alcotest.(check bool) "continue emitted" true (contains_sub wgsl.fragment "continue");
+  validate_glsl_program ~label:"ppx loops GLSL" glsl;
+  validate_glsl_es_program ~label:"ppx loops GLSL ES" glsl_es;
+  validate_wgsl_program ~label:"ppx loops WGSL" wgsl
 ;;
 
 (* PPX ergonomics: local let bindings, unary minus, vec*vec / vec/vec,
@@ -1854,6 +1919,10 @@ let () =
             "helper functions, splats, vec/scalar division"
             `Slow
             test_ppx_fns
+        ; Alcotest.test_case
+            "for/while loops, break/continue, compound assigns"
+            `Slow
+            test_ppx_loops
         ] )
     ; ( "backends"
       , [ Alcotest.test_case "WGSL produces non-empty output" `Quick test_wgsl_non_empty

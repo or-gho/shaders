@@ -446,6 +446,7 @@ module Private = struct
         { Stmt.fd_name = name; fd_params = params; fd_ret = ret; fd_body = body }
     ;;
 
+    let mkvar ty name = ty, name
     let fcall name args = Stmt.Fn_apply (name, args)
   end
 end

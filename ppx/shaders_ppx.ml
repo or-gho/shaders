@@ -45,6 +45,12 @@ type stmt =
   | SDiscard of Location.t
   | SReturn of Location.t * expr option
   | SCallStmt of Location.t * string * expr list
+  | SFor of Location.t * string * expr * expr * stmt list
+  | SForGen of Location.t * ty * string * expr * expr * stmt * stmt list
+  | SWhile of Location.t * expr * stmt list
+  | SBreak of Location.t
+  | SContinue of Location.t
+  | SStep of Location.t * string * int
 
 type fndef =
   { f_name : string
@@ -207,6 +213,12 @@ type token_kind =
   | TMinus
   | TStar
   | TSlash
+  | TPlusPlus
+  | TMinusMinus
+  | TPlusEq
+  | TMinusEq
+  | TStarEq
+  | TSlashEq
   | TComma
   | TEOF
 
@@ -327,16 +339,38 @@ let tokenize loc s =
          | _ -> raise_err loc "shader: expected '||'")
       | Some '+' ->
         advance ();
-        TPlus
+        (match peek () with
+         | Some '+' ->
+           advance ();
+           TPlusPlus
+         | Some '=' ->
+           advance ();
+           TPlusEq
+         | _ -> TPlus)
       | Some '-' ->
         advance ();
-        TMinus
+        (match peek () with
+         | Some '-' ->
+           advance ();
+           TMinusMinus
+         | Some '=' ->
+           advance ();
+           TMinusEq
+         | _ -> TMinus)
       | Some '*' ->
         advance ();
-        TStar
+        (match peek () with
+         | Some '=' ->
+           advance ();
+           TStarEq
+         | _ -> TStar)
       | Some '/' ->
         advance ();
-        TSlash
+        (match peek () with
+         | Some '=' ->
+           advance ();
+           TSlashEq
+         | _ -> TSlash)
       | Some c when is_letter c ->
         let start = !i in
         while
@@ -631,6 +665,23 @@ and parse_stmt st =
        let e = parse_expr st in
        expect st TSemi ";";
        SReturn (loc, Some e))
+  | { tok = TIdent "for"; loc } ->
+    ignore (next st);
+    parse_for st loc
+  | { tok = TIdent "while"; loc } ->
+    ignore (next st);
+    expect st TLParen "(";
+    let condition = parse_expr st in
+    expect st TRParen ")";
+    SWhile (loc, condition, parse_block st)
+  | { tok = TIdent "break"; loc } ->
+    ignore (next st);
+    expect st TSemi ";";
+    SBreak loc
+  | { tok = TIdent "continue"; loc } ->
+    ignore (next st);
+    expect st TSemi ";";
+    SContinue loc
   | { tok = TIdent s; _ } when is_type_name s ->
     (match peek2 st with
      | { tok = TIdent _; _ } ->
@@ -650,6 +701,40 @@ and parse_stmt st =
        let args = parse_args st in
        expect st TSemi ";";
        SCallStmt (loc, name, args)
+     | { tok = TPlusPlus; _ } ->
+       ignore (next st);
+       ignore (next st);
+       expect st TSemi ";";
+       SStep (loc, name, 1)
+     | { tok = TMinusMinus; _ } ->
+       ignore (next st);
+       ignore (next st);
+       expect st TSemi ";";
+       SStep (loc, name, -1)
+     | { tok = TPlusEq; _ } ->
+       ignore (next st);
+       ignore (next st);
+       let e = parse_expr st in
+       expect st TSemi ";";
+       SAssign (loc, name, EBinop (loc, "+", EVar (loc, name), e))
+     | { tok = TMinusEq; _ } ->
+       ignore (next st);
+       ignore (next st);
+       let e = parse_expr st in
+       expect st TSemi ";";
+       SAssign (loc, name, EBinop (loc, "-", EVar (loc, name), e))
+     | { tok = TStarEq; _ } ->
+       ignore (next st);
+       ignore (next st);
+       let e = parse_expr st in
+       expect st TSemi ";";
+       SAssign (loc, name, EBinop (loc, "*", EVar (loc, name), e))
+     | { tok = TSlashEq; _ } ->
+       ignore (next st);
+       ignore (next st);
+       let e = parse_expr st in
+       expect st TSemi ";";
+       SAssign (loc, name, EBinop (loc, "/", EVar (loc, name), e))
      | _ -> parse_assign st)
   | _ -> parse_assign st
 
@@ -659,6 +744,73 @@ and parse_assign st =
   let e = parse_expr st in
   expect st TSemi ";";
   SAssign (loc, name, e)
+
+and parse_for st loc =
+  expect st TLParen "(";
+  let d_ty =
+    match next st with
+    | { tok = TIdent s; loc = ty_loc } when is_type_name s -> ty_of_name ty_loc s
+    | { loc = ty_loc } ->
+      raise_err
+        ty_loc
+        "shader: for requires a declaration, e.g. 'for (int i = 0; i < n; i++)'"
+  in
+  if d_ty <> Int && d_ty <> Float
+  then raise_err loc "shader: for-loop variable must be int or float";
+  let name, _name_loc = parse_ident st in
+  expect st TEq "=";
+  let init = parse_expr st in
+  expect st TSemi ";";
+  let cond = parse_expr st in
+  expect st TSemi ";";
+  let step, step_plus_one = parse_for_step st name d_ty in
+  expect st TRParen ")";
+  let body = parse_block st in
+  let canonical_stop =
+    match cond with
+    | EBinop (_, "<", EVar (_, n), e) when n = name && d_ty = Int -> Some e
+    | EBinop (_, "<=", EVar (_, n), e) when n = name && d_ty = Int ->
+      Some (EBinop (loc, "+", e, EInt 1))
+    | EBinop (_, ">", e, EVar (_, n)) when n = name && d_ty = Int -> Some e
+    | EBinop (_, ">=", e, EVar (_, n)) when n = name && d_ty = Int ->
+      Some (EBinop (loc, "+", e, EInt 1))
+    | _ -> None
+  in
+  match canonical_stop with
+  | Some stop when step_plus_one -> SFor (loc, name, init, stop, body)
+  | _ -> SForGen (loc, d_ty, name, init, cond, step, body)
+
+and parse_for_step st loop_name d_ty =
+  let sname, sloc = parse_ident st in
+  let one = if d_ty = Float then EFloat 1.0 else EInt 1 in
+  let is_loop_var () = sname = loop_name in
+  match peek st with
+  | { tok = TPlusPlus; _ } ->
+    ignore (next st);
+    SAssign (sloc, sname, EBinop (sloc, "+", EVar (sloc, sname), one)), is_loop_var ()
+  | { tok = TMinusMinus; _ } ->
+    ignore (next st);
+    SAssign (sloc, sname, EBinop (sloc, "-", EVar (sloc, sname), one)), false
+  | { tok = TPlusEq; _ } ->
+    ignore (next st);
+    let e = parse_expr st in
+    let plus_one =
+      match e with
+      | EInt 1 -> d_ty = Int
+      | _ -> false
+    in
+    ( SAssign (sloc, sname, EBinop (sloc, "+", EVar (sloc, sname), e))
+    , is_loop_var () && plus_one )
+  | { tok = TMinusEq; _ } ->
+    ignore (next st);
+    let e = parse_expr st in
+    SAssign (sloc, sname, EBinop (sloc, "-", EVar (sloc, sname), e)), false
+  | { tok = TEq; _ } ->
+    ignore (next st);
+    let e = parse_expr st in
+    SAssign (sloc, sname, e), false
+  | { loc } ->
+    raise_err loc "shader: unsupported for-step; expected '++', '--', '+=', '-=', or '='"
 
 and parse_params st =
   expect st TLParen "(";
@@ -812,13 +964,14 @@ let e_apply fn args =
     (List.map (fun a -> Nolabel, a) args)
 ;;
 
-let e_ref loc ty name =
-  let ty_e = e_fun (types_path ty) in
-  let str = Ast_builder.Default.estring ~loc name in
-  Ast_builder.Default.pexp_tuple ~loc [ ty_e; str ]
-;;
-
 let e_var loc ty name = e_apply (e_fun "S.read") [ Ast_builder.Default.evar ~loc name ]
+
+(* Build an ['a var] for a shader-side name (canonical for-loop vars). *)
+let e_mkvar loc ty name =
+  e_apply
+    (e_fun "Private.S.mkvar")
+    [ e_fun (types_path ty); Ast_builder.Default.estring ~loc name ]
+;;
 
 let e_float f =
   Ast_builder.Default.pexp_constant
@@ -886,12 +1039,13 @@ let fn_for_call _loc name arg_tys =
 type local =
   | LLocal of string * ty * string
   | LParam of string * ty * string
+  | LForVar of string * ty * string
 
 let find_local locals name =
   List.find_opt
     (fun l ->
        match l with
-       | LLocal (n, _, _) | LParam (n, _, _) -> n = name)
+       | LLocal (n, _, _) | LParam (n, _, _) | LForVar (n, _, _) -> n = name)
     locals
 ;;
 
@@ -1036,6 +1190,8 @@ let rec type_expr
   | EVar (loc, name) ->
     (match find_local locals name with
      | Some (LLocal (_, l_ty, handle)) -> l_ty, e_var loc l_ty handle
+     | Some (LForVar (_, l_ty, sname)) ->
+       l_ty, e_apply (e_fun "S.read") [ e_mkvar loc l_ty sname ]
      | Some (LParam (_, l_ty, pname)) ->
        ( l_ty
        , e_apply
@@ -1262,11 +1418,55 @@ let emit_decls loc kind decls handles initial_acc body_emit =
   build initial_acc decls
 ;;
 
+(* Resolve an assignment target to (type, assign-expr, read-expr).
+   Mirrors the EVar rules: locals are OCaml-bound vars, canonical for-vars
+   are raw [(ty, name)] refs, and writable decls are stage vars. *)
+let resolve_assign_target kind tbl handles locals position_handle loc name =
+  match find_local locals name with
+  | Some (LParam _) -> raise_err loc "shader: cannot assign to parameter %S" name
+  | Some (LLocal (_, l_ty, handle)) ->
+    l_ty, Ast_builder.Default.evar ~loc handle, e_var loc l_ty handle
+  | Some (LForVar (_, l_ty, sname)) ->
+    let ref_e = e_mkvar loc l_ty sname in
+    l_ty, ref_e, e_apply (e_fun "S.read") [ ref_e ]
+  | None ->
+    (match Hashtbl.find_opt tbl name with
+     | None -> raise_err loc "shader: assignment to undeclared %S" name
+     | Some { b_ty; b_kind } ->
+       (match b_kind, kind with
+        | DUniform, _ -> raise_err loc "shader: cannot assign to uniform %S" name
+        | DAttribute, _ -> raise_err loc "shader: cannot assign to attribute %S" name
+        | DVarying, `Fragment ->
+          raise_err loc "shader: cannot assign to fragment varying %S" name
+        | DVarying, `Vertex -> ()
+        | DOutput, _ -> ());
+       let h =
+         if name = "gl_Position" then position_handle else Hashtbl.find handles name
+       in
+       b_ty, Ast_builder.Default.evar ~loc h, e_var loc b_ty h)
+;;
+
+(* Rewrite [continue]s belonging to a general for-loop (while-lowered)
+   into [step; continue] so the step still runs, matching C semantics.
+   Does not descend into nested loops. *)
+let rec rewrite_loop_continues step stmts =
+  List.concat_map
+    (function
+      | SContinue cloc -> [ step; SContinue cloc ]
+      | SIf (l, c, t, e) ->
+        [ SIf (l, c, rewrite_loop_continues step t, rewrite_loop_continues step e) ]
+      | (SFor _ | SForGen _ | SWhile _) as s -> [ s ]
+      | s -> [ s ])
+    stmts
+;;
+
 (* Emit one non-declaration statement.  [locals] is the list of in-scope
    local bindings; [fntbl] maps helper names to their signatures;
    [in_helper] marks emission inside a helper body (no stage I/O);
-   [fn_ret] is the enclosing helper's return type.  [new_handle]
-   allocates fresh OCaml identifiers for local var handles. *)
+   [fn_ret] is the enclosing helper's return type; [in_loop] marks
+   emission inside a loop body (break/continue allowed); [new_handle]
+   allocates fresh OCaml identifiers for local var handles and
+   [new_for_name] fresh shader-side names for canonical for-vars. *)
 let rec emit_stmt
           kind
           tbl
@@ -1277,33 +1477,12 @@ let rec emit_stmt
           ~fntbl
           ~in_helper
           ~fn_ret
+          ~in_loop
+          ~new_for_name
   = function
   | SAssign (assign_loc, lhs_name, rhs) ->
-    let target_ty, lhs =
-      match find_local locals lhs_name with
-      | Some (LParam _) ->
-        raise_err assign_loc "shader: cannot assign to parameter %S" lhs_name
-      | Some (LLocal (_, l_ty, handle)) ->
-        l_ty, Ast_builder.Default.evar ~loc:assign_loc handle
-      | None ->
-        (match Hashtbl.find_opt tbl lhs_name with
-         | None -> raise_err assign_loc "shader: assignment to undeclared %S" lhs_name
-         | Some { b_ty; b_kind } ->
-           (match b_kind, kind with
-            | DUniform, _ ->
-              raise_err assign_loc "shader: cannot assign to uniform %S" lhs_name
-            | DAttribute, _ ->
-              raise_err assign_loc "shader: cannot assign to attribute %S" lhs_name
-            | DVarying, `Fragment ->
-              raise_err assign_loc "shader: cannot assign to fragment varying %S" lhs_name
-            | DVarying, `Vertex -> ()
-            | DOutput, _ -> ());
-           let lhs =
-             if lhs_name = "gl_Position"
-             then Ast_builder.Default.evar ~loc:assign_loc position_handle
-             else Ast_builder.Default.evar ~loc:assign_loc (Hashtbl.find handles lhs_name)
-           in
-           b_ty, lhs)
+    let target_ty, lhs, _ =
+      resolve_assign_target kind tbl handles locals position_handle assign_loc lhs_name
     in
     let rhs_ty, rhs_e =
       type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl rhs
@@ -1334,6 +1513,8 @@ let rec emit_stmt
         ~fntbl
         ~in_helper
         ~fn_ret
+        ~in_loop
+        ~new_for_name
         body
     in
     Ast_builder.Default.pexp_apply
@@ -1395,6 +1576,81 @@ let rec emit_stmt
                 ; packed_args arg_exprs
                 ]
             ]))
+  | SWhile (loc, condition, body) ->
+    let condition_ty, condition_expr =
+      type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl condition
+    in
+    if condition_ty <> Bool
+    then raise_err loc "shader: while condition must have type bool";
+    let body_e =
+      emit_seq
+        kind
+        tbl
+        handles
+        locals
+        position_handle
+        ~declared:[]
+        new_handle
+        ~fntbl
+        ~in_helper
+        ~fn_ret
+        ~in_loop:true
+        ~new_for_name
+        body
+    in
+    e_apply (e_fun "S.while_") [ condition_expr; body_e ]
+  | SFor (loc, name, init, stop, body) ->
+    let init_ty, init_e =
+      type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl init
+    in
+    if init_ty <> Int then raise_err loc "shader: for-loop start must have type int";
+    let stop_ty, stop_e =
+      type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl stop
+    in
+    if stop_ty <> Int then raise_err loc "shader: for-loop bound must have type int";
+    let sname = new_for_name () in
+    let locals' = LForVar (name, Int, sname) :: locals in
+    let body_e =
+      emit_seq
+        kind
+        tbl
+        handles
+        locals'
+        position_handle
+        ~declared:[]
+        new_handle
+        ~fntbl
+        ~in_helper
+        ~fn_ret
+        ~in_loop:true
+        ~new_for_name
+        body
+    in
+    e_apply (e_fun "S.for_") [ e_mkvar loc Int sname; init_e; stop_e; body_e ]
+  | SForGen _ -> invalid_arg "emit_stmt: general for-loops are handled by emit_seq"
+  | SBreak loc ->
+    if not in_loop then raise_err loc "shader: break is only valid inside a loop";
+    e_fun "S.break_"
+  | SContinue loc ->
+    if not in_loop then raise_err loc "shader: continue is only valid inside a loop";
+    e_fun "S.continue_"
+  | SStep (loc, name, delta) ->
+    let target_ty, lhs, read_e =
+      resolve_assign_target kind tbl handles locals position_handle loc name
+    in
+    let lit_e, fn =
+      match target_ty, delta > 0 with
+      | Int, true -> e_apply (e_fun "E.int") [ e_int 1 ], "E.add_i"
+      | Int, false -> e_apply (e_fun "E.int") [ e_int 1 ], "E.sub_i"
+      | Float, true -> e_apply (e_fun "E.float") [ e_float 1.0 ], "E.add_f"
+      | Float, false -> e_apply (e_fun "E.float") [ e_float 1.0 ], "E.sub_f"
+      | _ ->
+        raise_err
+          loc
+          "shader: ++/-- only valid on int or float variables, got %s"
+          (ty_name target_ty)
+    in
+    e_apply (e_fun "S.assign") [ lhs; e_apply (e_fun fn) [ read_e; lit_e ] ]
 
 (* Emit a whole block as an expression of type ['stage stmt list].
    [locals] is the in-scope local environment; [declared] tracks the names
@@ -1411,11 +1667,13 @@ and emit_seq
       ~fntbl
       ~in_helper
       ~fn_ret
+      ~in_loop
+      ~new_for_name
       stmts
   =
   let rec take acc = function
     | [] -> List.rev acc, []
-    | SLocal _ :: _ as rest -> List.rev acc, rest
+    | (SLocal _ :: _ | SForGen _ :: _) as rest -> List.rev acc, rest
     | s :: rest ->
       take
         (emit_stmt
@@ -1428,6 +1686,8 @@ and emit_seq
            ~fntbl
            ~in_helper
            ~fn_ret
+           ~in_loop
+           ~new_for_name
            s
          :: acc)
         rest
@@ -1475,6 +1735,8 @@ and emit_seq
         ~fntbl
         ~in_helper
         ~fn_ret
+        ~in_loop
+        ~new_for_name
         tail
     in
     let let_e =
@@ -1492,11 +1754,93 @@ and emit_seq
     e_apply
       (e_fun "List.append")
       [ Ast_builder.Default.elist ~loc:Location.none prefix; let_e ]
+  | SForGen (loc, d_ty, name, init, cond, step, body) :: tail ->
+    if not (name_ok name) then raise_err loc "shader: %S is not a valid identifier" name;
+    if
+      String.starts_with ~prefix:"gl_" name
+      || String.starts_with ~prefix:"__" name
+      || (String.length name >= 2
+          && String.sub name 0 2 = "_p"
+          && String.length name > 2
+          && String.for_all
+               (fun c -> c >= '0' && c <= '9')
+               (String.sub name 2 (String.length name - 2)))
+    then raise_err loc "shader: %S is reserved" name;
+    if is_type_name name then raise_err loc "shader: %S is a type name" name;
+    if List.mem name declared
+    then raise_err loc "shader: duplicate local variable %S" name;
+    let init_ty, init_e =
+      type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl init
+    in
+    if init_ty <> d_ty
+    then
+      raise_err
+        loc
+        "shader: type mismatch in declaration of %S: declared %s, got %s"
+        name
+        (ty_name d_ty)
+        (ty_name init_ty);
+    let handle = new_handle () in
+    let locals' = LLocal (name, d_ty, handle) :: locals in
+    let cond_ty, cond_e =
+      type_expr ~handles ~locals:locals' ~position_handle ~kind ~fntbl ~in_helper tbl cond
+    in
+    if cond_ty <> Bool then raise_err loc "shader: for condition must have type bool";
+    let body_e =
+      emit_seq
+        kind
+        tbl
+        handles
+        locals'
+        position_handle
+        ~declared:[]
+        new_handle
+        ~fntbl
+        ~in_helper
+        ~fn_ret
+        ~in_loop:true
+        ~new_for_name
+        (rewrite_loop_continues step body @ [ step ])
+    in
+    let while_e = e_apply (e_fun "S.while_") [ cond_e; body_e ] in
+    let loop_e =
+      e_apply
+        (e_fun "S.var")
+        [ init_e
+        ; Ast_builder.Default.pexp_fun
+            ~loc
+            Nolabel
+            None
+            (Ast_builder.Default.pvar ~loc handle)
+            (Ast_builder.Default.elist ~loc [ while_e ])
+        ]
+    in
+    let tail_e =
+      emit_seq
+        kind
+        tbl
+        handles
+        locals
+        position_handle
+        ~declared
+        new_handle
+        ~fntbl
+        ~in_helper
+        ~fn_ret
+        ~in_loop
+        ~new_for_name
+        tail
+    in
+    e_apply
+      (e_fun "List.append")
+      [ Ast_builder.Default.elist ~loc:Location.none prefix
+      ; e_apply (e_fun "List.append") [ loop_e; tail_e ]
+      ]
   | _ :: _ -> invalid_arg "emit_seq: internal error"
 ;;
 
 (* Emit one helper function definition as an S.fn_def statement. *)
-let emit_fn kind tbl fntbl handles position_handle new_handle (f : fndef) =
+let emit_fn kind tbl fntbl handles position_handle new_handle new_for_name (f : fndef) =
   let params_env =
     List.mapi (fun i (pt, pn, _) -> LParam (pn, pt, "_p" ^ string_of_int i)) f.f_params
   in
@@ -1537,6 +1881,8 @@ let emit_fn kind tbl fntbl handles position_handle new_handle (f : fndef) =
       ~fntbl
       ~in_helper:true
       ~fn_ret:f.f_ret
+      ~in_loop:false
+      ~new_for_name
       f.f_body
   in
   e_apply
@@ -1558,6 +1904,11 @@ let emit_payload (p : payload) =
     incr local_count;
     "__shader_local_" ^ string_of_int !local_count
   in
+  let for_count = ref 0 in
+  let new_for_name () =
+    incr for_count;
+    "_f" ^ string_of_int !for_count
+  in
   let fntbl = build_fn_table p in
   List.iter
     (fun f ->
@@ -1565,7 +1916,9 @@ let emit_payload (p : payload) =
        then raise_err f.f_loc "shader: %S conflicts with a declaration" f.f_name)
     p.s_fns;
   let fn_exprs =
-    List.map (emit_fn p.s_kind tbl fntbl handles position_handle new_handle) p.s_fns
+    List.map
+      (emit_fn p.s_kind tbl fntbl handles position_handle new_handle new_for_name)
+      p.s_fns
   in
   let body_stmts =
     emit_seq
@@ -1579,6 +1932,8 @@ let emit_payload (p : payload) =
       ~fntbl
       ~in_helper:false
       ~fn_ret:None
+      ~in_loop:false
+      ~new_for_name
       p.s_body
   in
   let body =

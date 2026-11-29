@@ -632,6 +632,10 @@ module Private : sig
       -> 'stage block
       -> 'stage stmt
 
+    (** [mkvar ty name] builds a raw variable reference by shader name.
+          Used by the PPX for canonical for-loop variables. *)
+    val mkvar : 'a ty -> string -> 'a var
+
     (** [fcall name args] calls a [void] helper as a statement. *)
     val fcall : string -> E.packed_expr list -> 'stage stmt
   end

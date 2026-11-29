@@ -342,3 +342,99 @@ Statement-position calls must name a declared helper.
                                           ^^^^^
   Error: shader: "bogus" is not a declared helper function
   [2]
+
+'break' outside a loop is rejected.
+
+  $ cat > c29.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { break; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c29.ml
+  File "c29.ml", line 1, characters 36-41:
+  1 | let _ = [%shader.fragment {| void { break; } |}];;
+                                          ^^^^^
+  Error: shader: break is only valid inside a loop
+  [2]
+
+'continue' outside a loop is rejected.
+
+  $ cat > c30.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { continue; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c30.ml
+  File "c30.ml", line 1, characters 36-44:
+  1 | let _ = [%shader.fragment {| void { continue; } |}];;
+                                          ^^^^^^^^
+  Error: shader: continue is only valid inside a loop
+  [2]
+
+'break' inside a helper function is rejected (helpers have no loop context).
+
+  $ cat > c31.ml <<'EOF'
+  > let _ = [%shader.fragment {| void f() { break; } void { } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c31.ml
+  File "c31.ml", line 1, characters 40-45:
+  1 | let _ = [%shader.fragment {| void f() { break; } void { } |}];;
+                                              ^^^^^
+  Error: shader: break is only valid inside a loop
+  [2]
+
+Non-scalar for-loop variables are rejected.
+
+  $ cat > c32.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { for (vec3 i = vec3(0.0); i < 1.0; i++) { } } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c32.ml
+  File "c32.ml", line 1, characters 36-39:
+  1 | let _ = [%shader.fragment {| void { for (vec3 i = vec3(0.0); i < 1.0; i++) { } } |}];;
+                                          ^^^
+  Error: shader: for-loop variable must be int or float
+  [2]
+
+Assign-form for-headers (without a declaration) are rejected.
+
+  $ cat > c33.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { int i = 0; for (i = 0; i < 3; i++) { } } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c33.ml
+  File "c33.ml", line 1, characters 52-53:
+  1 | let _ = [%shader.fragment {| void { int i = 0; for (i = 0; i < 3; i++) { } } |}];;
+                                                          ^
+  Error: shader: for requires a declaration, e.g. 'for (int i = 0; i < n; i++)'
+  [2]
+
+'++'/'--' on non-scalar variables are rejected.
+
+  $ cat > c34.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { vec3 v = vec3(0.0); v++; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c34.ml
+  File "c34.ml", line 1, characters 56-57:
+  1 | let _ = [%shader.fragment {| void { vec3 v = vec3(0.0); v++; } |}];;
+                                                              ^
+  Error: shader: ++/-- only valid on int or float variables, got vec3
+  [2]
+
+'while' conditions must have type bool.
+
+  $ cat > c35.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { float x = 1.0; while (x) { x += 1.0; } } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c35.ml
+  File "c35.ml", line 1, characters 51-56:
+  1 | let _ = [%shader.fragment {| void { float x = 1.0; while (x) { x += 1.0; } } |}];;
+                                                         ^^^^^
+  Error: shader: while condition must have type bool
+  [2]
+
+Compound assigns keep strict literal typing (float += int literal fails).
+
+  $ cat > c36.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { float x = 1.0; x += 1; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c36.ml
+  File "c36.ml", line 1, characters 51-52:
+  1 | let _ = [%shader.fragment {| void { float x = 1.0; x += 1; } |}];;
+                                                         ^
+  Error: shader: unsupported operator + on these types
+  [2]

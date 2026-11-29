@@ -196,6 +196,15 @@ let check_name kind name (existing : string list) =
     in
     digits 2
   then invalid_arg (Printf.sprintf "Shader: %S is reserved" name);
+  if
+    String.length name >= 2
+    && String.sub name 0 2 = "_f"
+    &&
+    let rec digits i =
+      i = String.length name || (name.[i] >= '0' && name.[i] <= '9' && digits (i + 1))
+    in
+    digits 2
+  then invalid_arg (Printf.sprintf "Shader: %S is reserved" name);
   if String.starts_with ~prefix:"__" name
   then invalid_arg (Printf.sprintf "Shader: %S is reserved" name);
   if List.mem name existing
