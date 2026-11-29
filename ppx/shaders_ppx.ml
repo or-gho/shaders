@@ -793,14 +793,16 @@ let build_table (payload : payload) =
 
 type typed = ty * expression
 
+let rec longident_of s =
+  match String.rindex_opt s '.' with
+  | None -> Lident s
+  | Some i ->
+    Ldot (longident_of (String.sub s 0 i), String.sub s (i + 1) (String.length s - i - 1))
+;;
+
 let e_fun name =
   let loc = Location.none in
-  match String.index_opt name '.' with
-  | None -> Ast_builder.Default.pexp_ident ~loc { txt = Lident name; loc }
-  | Some i ->
-    let m = String.sub name 0 i in
-    let f = String.sub name (i + 1) (String.length name - i - 1) in
-    Ast_builder.Default.pexp_ident ~loc { txt = Ldot (Lident m, f); loc }
+  Ast_builder.Default.pexp_ident ~loc { txt = longident_of name; loc }
 ;;
 
 let e_apply fn args =
@@ -994,7 +996,7 @@ let result_ty_of_fn = function
 let packed_args arg_exprs =
   Ast_builder.Default.elist
     ~loc:Location.none
-    (List.map (fun e -> e_apply (e_fun "E.pack") [ e ]) arg_exprs)
+    (List.map (fun e -> e_apply (e_fun "Private.E.pack") [ e ]) arg_exprs)
 ;;
 
 let check_fn_app loc name fi arg_tys =
@@ -1037,7 +1039,7 @@ let rec type_expr
      | Some (LParam (_, l_ty, pname)) ->
        ( l_ty
        , e_apply
-           (e_fun "E.param")
+           (e_fun "Private.E.param")
            [ e_fun (types_path l_ty); Ast_builder.Default.estring ~loc pname ] )
      | None ->
        (match Hashtbl.find_opt tbl name with
@@ -1088,7 +1090,7 @@ let rec type_expr
         | Some rt ->
           ( rt
           , e_apply
-              (e_fun "E.call")
+              (e_fun "Private.E.call")
               [ e_fun (types_path rt)
               ; Ast_builder.Default.estring ~loc name
               ; packed_args arg_exprs
@@ -1381,13 +1383,13 @@ let rec emit_stmt
        (match fi.fi_ret with
         | None ->
           e_apply
-            (e_fun "S.fcall")
+            (e_fun "Private.S.fcall")
             [ Ast_builder.Default.estring ~loc name; packed_args arg_exprs ]
         | Some rt ->
           e_apply
             (e_fun "S.eval")
             [ e_apply
-                (e_fun "E.call")
+                (e_fun "Private.E.call")
                 [ e_fun (types_path rt)
                 ; Ast_builder.Default.estring ~loc name
                 ; packed_args arg_exprs
@@ -1477,9 +1479,8 @@ and emit_seq
     in
     let let_e =
       e_apply
-        (e_fun "S.let_")
-        [ e_fun (types_path d_ty)
-        ; init_e
+        (e_fun "S.var")
+        [ init_e
         ; Ast_builder.Default.pexp_fun
             ~loc
             Nolabel
@@ -1506,7 +1507,7 @@ let emit_fn kind tbl fntbl handles position_handle new_handle (f : fndef) =
          (fun i (pt, _, _) ->
             Ast_builder.Default.pexp_tuple
               ~loc:f.f_loc
-              [ e_apply (e_fun "any") [ e_fun (types_path pt) ]
+              [ e_apply (e_fun "Private.any") [ e_fun (types_path pt) ]
               ; Ast_builder.Default.estring ~loc:f.f_loc ("_p" ^ string_of_int i)
               ])
          f.f_params)
@@ -1522,7 +1523,7 @@ let emit_fn kind tbl fntbl handles position_handle new_handle (f : fndef) =
       Ast_builder.Default.pexp_construct
         ~loc:f.f_loc
         { txt = Lident "Some"; loc = f.f_loc }
-        (Some (e_apply (e_fun "any") [ e_fun (types_path rt) ]))
+        (Some (e_apply (e_fun "Private.any") [ e_fun (types_path rt) ]))
   in
   let body =
     emit_seq
@@ -1539,7 +1540,7 @@ let emit_fn kind tbl fntbl handles position_handle new_handle (f : fndef) =
       f.f_body
   in
   e_apply
-    (e_fun "S.fn_def")
+    (e_fun "Private.S.fn_def")
     [ Ast_builder.Default.estring ~loc:f.f_loc f.f_name; fd_params; fd_ret; body ]
 ;;
 

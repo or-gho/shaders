@@ -28,5 +28,8 @@ export default {
       ...Object.fromEntries(pkgs.map((p) => [p, resolve(nm, p)])),
     },
   },
+  // These packages are dune build artifacts rewritten by `dune build @web`;
+  // never let vite's dep optimizer serve a stale pre-bundled copy.
+  optimizeDeps: { exclude: pkgs },
   server: { port: 8000, strictPort: true },
 }

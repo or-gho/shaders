@@ -282,3 +282,138 @@ let rec exists : type a. ('b. 'b t -> bool) -> a t -> bool =
           | Pack x -> exists p x)
        (children e)
 ;;
+
+(* Result type descriptor of an expression node, used by the façade to
+   infer declaration types (e.g. [S.let_]/[S.var]). *)
+let ty (type a) : a t -> a Types.t = function
+  | Float_const _ -> Types.Float
+  | Int_const _ -> Types.Int
+  | UInt_const _ -> Types.UInt
+  | Bool_const _ -> Types.Bool
+  | Var (ty, _) -> ty
+  | Frag_coord -> Types.Vec4
+  | Fadd (_, _) -> Types.Float
+  | Fsub (_, _) -> Types.Float
+  | Fmul (_, _) -> Types.Float
+  | Fdiv (_, _) -> Types.Float
+  | Fneg _ -> Types.Float
+  | Iadd (_, _) -> Types.Int
+  | Isub (_, _) -> Types.Int
+  | Imul (_, _) -> Types.Int
+  | Idiv (_, _) -> Types.Int
+  | Ineg _ -> Types.Int
+  | Flt (_, _) -> Types.Bool
+  | Fle (_, _) -> Types.Bool
+  | Fgt (_, _) -> Types.Bool
+  | Fge (_, _) -> Types.Bool
+  | Feq_f (_, _) -> Types.Bool
+  | Fne_f (_, _) -> Types.Bool
+  | Ilt (_, _) -> Types.Bool
+  | Ile (_, _) -> Types.Bool
+  | Igt (_, _) -> Types.Bool
+  | Ige (_, _) -> Types.Bool
+  | Ieq (_, _) -> Types.Bool
+  | Ine (_, _) -> Types.Bool
+  | And (_, _) -> Types.Bool
+  | Or (_, _) -> Types.Bool
+  | Not _ -> Types.Bool
+  | Vec2_of_f _ -> Types.Vec2
+  | Vec2_of_ff (_, _) -> Types.Vec2
+  | Vec3_of_f _ -> Types.Vec3
+  | Vec3_of_fff (_, _, _) -> Types.Vec3
+  | Vec3_of_v2_f (_, _) -> Types.Vec3
+  | Vec4_of_f _ -> Types.Vec4
+  | Vec4_of_ffff (_, _, _, _) -> Types.Vec4
+  | Vec4_of_v3_f (_, _) -> Types.Vec4
+  | Vec4_of_v2_ff (_, _, _) -> Types.Vec4
+  | V2add (_, _) -> Types.Vec2
+  | V2sub (_, _) -> Types.Vec2
+  | V2mul (_, _) -> Types.Vec2
+  | V2div (_, _) -> Types.Vec2
+  | V2scale (_, _) -> Types.Vec2
+  | V2neg _ -> Types.Vec2
+  | V3add (_, _) -> Types.Vec3
+  | V3sub (_, _) -> Types.Vec3
+  | V3mul (_, _) -> Types.Vec3
+  | V3div (_, _) -> Types.Vec3
+  | V3scale (_, _) -> Types.Vec3
+  | V3neg _ -> Types.Vec3
+  | V4add (_, _) -> Types.Vec4
+  | V4sub (_, _) -> Types.Vec4
+  | V4mul (_, _) -> Types.Vec4
+  | V4div (_, _) -> Types.Vec4
+  | V4scale (_, _) -> Types.Vec4
+  | V4neg _ -> Types.Vec4
+  | V2x _ -> Types.Float
+  | V2y _ -> Types.Float
+  | V3x _ -> Types.Float
+  | V3y _ -> Types.Float
+  | V3z _ -> Types.Float
+  | V3xy _ -> Types.Vec2
+  | V4x _ -> Types.Float
+  | V4y _ -> Types.Float
+  | V4z _ -> Types.Float
+  | V4w _ -> Types.Float
+  | V4xyz _ -> Types.Vec3
+  | V4xy _ -> Types.Vec2
+  | Dot_v2 (_, _) -> Types.Float
+  | Dot_v3 (_, _) -> Types.Float
+  | Dot_v4 (_, _) -> Types.Float
+  | Cross_v3 (_, _) -> Types.Vec3
+  | Length_v2 _ -> Types.Float
+  | Length_v3 _ -> Types.Float
+  | Length_v4 _ -> Types.Float
+  | Distance_v3 (_, _) -> Types.Float
+  | Normalize_v2 _ -> Types.Vec2
+  | Normalize_v3 _ -> Types.Vec3
+  | Normalize_v4 _ -> Types.Vec4
+  | Reflect_v3 (_, _) -> Types.Vec3
+  | Refract_v3 (_, _, _) -> Types.Vec3
+  | Dpdx_f _ -> Types.Float
+  | Dpdy_f _ -> Types.Float
+  | Fwidth_f _ -> Types.Float
+  | Mat2_mul_vec2 (_, _) -> Types.Vec2
+  | Mat3_mul_vec3 (_, _) -> Types.Vec3
+  | Mat4_mul_vec4 (_, _) -> Types.Vec4
+  | Mat2_mul_mat2 (_, _) -> Types.Mat2
+  | Mat3_mul_mat3 (_, _) -> Types.Mat3
+  | Mat4_mul_mat4 (_, _) -> Types.Mat4
+  | Transpose_m2 _ -> Types.Mat2
+  | Transpose_m3 _ -> Types.Mat3
+  | Transpose_m4 _ -> Types.Mat4
+  | Inverse_m4 _ -> Types.Mat4
+  | Determinant_m4 _ -> Types.Float
+  | Abs_f _ -> Types.Float
+  | Sign_f _ -> Types.Float
+  | Floor _ -> Types.Float
+  | Ceil _ -> Types.Float
+  | Fract _ -> Types.Float
+  | Sqrt _ -> Types.Float
+  | InverseSqrt _ -> Types.Float
+  | Pow (_, _) -> Types.Float
+  | Exp _ -> Types.Float
+  | Log _ -> Types.Float
+  | Sin _ -> Types.Float
+  | Cos _ -> Types.Float
+  | Tan _ -> Types.Float
+  | Asin _ -> Types.Float
+  | Acos _ -> Types.Float
+  | Atan _ -> Types.Float
+  | Atan2 (_, _) -> Types.Float
+  | Min_f (_, _) -> Types.Float
+  | Max_f (_, _) -> Types.Float
+  | Clamp_f (_, _, _) -> Types.Float
+  | Mix_f (_, _, _) -> Types.Float
+  | Step_f (_, _) -> Types.Float
+  | Smoothstep_f (_, _, _) -> Types.Float
+  | Float_of_int _ -> Types.Float
+  | Int_of_float _ -> Types.Int
+  | UInt_of_int _ -> Types.UInt
+  | Int_of_uint _ -> Types.Int
+  | Texture2D (_, _) -> Types.Vec4
+  | Texture2D_lod (_, _, _) -> Types.Vec4
+  | Texture2DShadow (_, _) -> Types.Float
+  | TextureCube (_, _) -> Types.Vec4
+  | TexelFetch2D (_, _, _) -> Types.Vec4
+  | Call (ty, _, _) -> ty
+;;

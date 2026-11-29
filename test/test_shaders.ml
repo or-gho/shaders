@@ -390,67 +390,50 @@ let kitchen_vertex =
   let vb, v_color = Vertex.varying "v_color" Ty.vec3 vb in
   let vb, v_uv = Vertex.varying "v_uv" Ty.vec2 vb in
   Vertex.body vb (fun gl_position ->
-    S.let_
-      Ty.vec3
-      (E.vec3
-         (E.add_f (E.mul_f (E.float 2.0) (E.v3x position)) (E.sin time))
-         (E.sub_f (E.v3y position) (E.float 0.5))
-         (E.mul_f (E.v3z position) (E.cos time)))
-      (fun p ->
-         let pe = S.read p in
-         S.let_
-           Ty.float
-           (E.mul_f (E.sin time) (E.cos time))
-           (fun s ->
-              let se = S.read s in
-              S.let_ Ty.int (E.int 0) (fun i ->
-                [ S.assign v_color (E.scale_v3 se (E.normalize3 pe))
-                ; S.assign v_uv uv
-                ; S.if_
-                    (E.gt_f (E.dot3 pe pe) (E.float 1.0))
-                    ~then_:
-                      [ S.assign
-                          v_color
-                          (E.add_v3
-                             (S.read v_color)
-                             (E.vec3 (E.float 0.1) (E.float 0.2) (E.float 0.3)))
-                      ]
-                    ~else_:
-                      [ S.assign
-                          v_color
-                          (E.sub_v3
-                             (S.read v_color)
-                             (E.vec3 (E.float 0.1) (E.float 0.0) (E.float 0.2)))
-                      ]
-                ; S.for_
-                    i
-                    (E.int 0)
-                    (E.int 4)
-                    [ S.assign v_color (E.scale_v3 (E.float 1.01) (S.read v_color))
-                    ; S.eval (E.dot3 (S.read v_color) (S.read v_color))
-                    ]
-                ; S.while_
-                    (E.gt_f (E.length3 (S.read v_color)) (E.float 1.0e9))
-                    [ S.break_ ]
-                ; S.while_
-                    (E.lt_f (E.v3x (S.read v_color)) (E.float 0.0))
-                    [ S.continue_
-                    ; S.assign v_color (E.scale_v3 (E.float 0.5) (S.read v_color))
-                    ]
-                ; S.eval (E.length3 (E.cross3 (S.read v_color) (E.normalize3 pe)))
-                ; S.eval (E.distance3 pe (E.cross3 (S.read v_color) (E.normalize3 pe)))
-                ; S.eval (E.reflect3 pe (E.normalize3 pe))
-                ; S.eval (E.clamp_f (E.fract_f se) (E.float 0.0) (E.float 1.0))
-                ; S.eval (E.smoothstep_f (E.float 0.0) (E.float 1.0) se)
-                ; S.eval (E.mix_f (E.float 0.0) (E.float 1.0) se)
-                ; S.eval (E.step_f (E.float 0.5) se)
-                ; S.eval (E.pow se (E.float 2.0))
-                ; S.eval (E.min_f se (E.max_f se (E.float 0.25)))
-                ; S.eval (E.float_of_int (E.int_of_float se))
-                ; S.assign
-                    gl_position
-                    (E.mat4_mul_vec4 mvp (E.vec4_of_vec3 pe (E.float 1.0)))
-                ]))))
+    let open S.Syntax in
+    let* pe =
+      E.vec3
+        (E.add_f (E.mul_f (E.float 2.0) (E.v3x position)) (E.sin time))
+        (E.sub_f (E.v3y position) (E.float 0.5))
+        (E.mul_f (E.v3z position) (E.cos time))
+    in
+    let* se = E.mul_f (E.sin time) (E.cos time) in
+    let+ i = E.int 0 in
+    [ v_color <-- E.scale_v3 se (E.normalize3 pe)
+    ; v_uv <-- uv
+    ; S.if_
+        (E.gt_f (E.dot3 pe pe) (E.float 1.0))
+        ~then_:
+          [ v_color
+            <-- E.add_v3 !.v_color (E.vec3 (E.float 0.1) (E.float 0.2) (E.float 0.3))
+          ]
+        ~else_:
+          [ v_color
+            <-- E.sub_v3 !.v_color (E.vec3 (E.float 0.1) (E.float 0.0) (E.float 0.2))
+          ]
+    ; S.for_
+        i
+        (E.int 0)
+        (E.int 4)
+        [ v_color <-- E.scale_v3 (E.float 1.01) !.v_color
+        ; S.eval (E.dot3 !.v_color !.v_color)
+        ]
+    ; S.while_ (E.gt_f (E.length3 !.v_color) (E.float 1.0e9)) [ S.break_ ]
+    ; S.while_
+        (E.lt_f (E.v3x !.v_color) (E.float 0.0))
+        [ S.continue_; v_color <-- E.scale_v3 (E.float 0.5) !.v_color ]
+    ; S.eval (E.length3 (E.cross3 !.v_color (E.normalize3 pe)))
+    ; S.eval (E.distance3 pe (E.cross3 !.v_color (E.normalize3 pe)))
+    ; S.eval (E.reflect3 pe (E.normalize3 pe))
+    ; S.eval (E.clamp_f (E.fract_f se) (E.float 0.0) (E.float 1.0))
+    ; S.eval (E.smoothstep_f (E.float 0.0) (E.float 1.0) se)
+    ; S.eval (E.mix_f (E.float 0.0) (E.float 1.0) se)
+    ; S.eval (E.step_f (E.float 0.5) se)
+    ; S.eval (E.pow se (E.float 2.0))
+    ; S.eval (E.min_f se (E.max_f se (E.float 0.25)))
+    ; S.eval (E.float_of_int (E.int_of_float se))
+    ; gl_position <-- E.mat4_mul_vec4 mvp (E.vec4_of_vec3 pe (E.float 1.0))
+    ])
 ;;
 
 let kitchen_fragment =
@@ -462,25 +445,20 @@ let kitchen_fragment =
   let fb, frag_color = Fragment.output "frag_color" Ty.vec4 fb in
   Fragment.body
     fb
-    (S.let_ Ty.vec4 (E.texture2d tex v_uv) (fun t ->
-       let te = S.read t in
-       S.let_
-         Ty.float
-         (E.clamp_f (E.fract_f time) (E.float 0.0) (E.float 1.0))
-         (fun k ->
-            let ke = S.read k in
-            [ S.assign
-                frag_color
-                (E.vec4
-                   (E.add_f
-                      (E.mul_f (E.v4x te) (E.v3x v_color))
-                      (E.mul_f (E.v4y te) (E.v3y v_color)))
-                   (E.add_f (E.mul_f (E.v4z te) (E.v3z v_color)) ke)
-                   (E.mul_f (E.v4w te) (E.v3x v_color))
-                   (E.v4w te))
-            ; S.eval (E.texture2d_lod tex v_uv ke)
-            ; S.if_ (E.lt_f (E.v3x v_color) (E.float 0.0)) ~then_:[ S.discard ] ~else_:[]
-            ])))
+    (let open S.Syntax in
+     let* te = E.texture2d tex v_uv in
+     let* ke = E.clamp_f (E.fract_f time) (E.float 0.0) (E.float 1.0) in
+     [ frag_color
+       <-- E.vec4
+             (E.add_f
+                (E.mul_f (E.v4x te) (E.v3x v_color))
+                (E.mul_f (E.v4y te) (E.v3y v_color)))
+             (E.add_f (E.mul_f (E.v4z te) (E.v3z v_color)) ke)
+             (E.mul_f (E.v4w te) (E.v3x v_color))
+             (E.v4w te)
+     ; S.eval (E.texture2d_lod tex v_uv ke)
+     ; S.if_ (E.lt_f (E.v3x v_color) (E.float 0.0)) ~then_:[ S.discard ] ~else_:[]
+     ])
 ;;
 
 (* ------------------------------------------------------------------ *)
@@ -934,10 +912,9 @@ let test_writable_local () =
   let fs =
     Fragment.body
       fb
-      (S.let_ Ty.float (E.float 1.) (fun v ->
-         [ S.assign v (E.float 2.)
-         ; S.assign out (E.vec4 (S.read v) (E.float 0.) (E.float 0.) (E.float 1.))
-         ]))
+      (let open S.Syntax in
+       let+ v = E.float 1. in
+       [ v <-- E.float 2.; out <-- E.vec4 !.v (E.float 0.) (E.float 0.) (E.float 1.) ])
   in
   let glsl = compile_ok ~label:"writable local GLSL" ~backend:GLSL vs fs in
   let glsl_es = compile_ok ~label:"writable local GLSL ES" ~backend:GLSL_ES vs fs in
@@ -950,6 +927,82 @@ let test_writable_local () =
   validate_glsl_program ~label:"writable local GLSL" glsl;
   validate_glsl_es_program ~label:"writable local GLSL ES" glsl_es;
   validate_wgsl_program ~label:"writable local WGSL" wgsl
+;;
+
+(* S.Syntax operators must produce exactly the same IR as the explicit
+   S.let_/S.var/S.assign/S.read forms.  Generated local names (_l<N>)
+   differ between the two builds, so they are normalised away. *)
+let normalize_let_names s =
+  let n = String.length s in
+  let b = Buffer.create n in
+  let rec go i =
+    if i >= n
+    then ()
+    else if
+      i + 2 < n && s.[i] = '_' && s.[i + 1] = 'l' && s.[i + 2] >= '0' && s.[i + 2] <= '9'
+    then (
+      let j = ref (i + 2) in
+      while !j < n && s.[!j] >= '0' && s.[!j] <= '9' do
+        incr j
+      done;
+      Buffer.add_string b "_l";
+      go !j)
+    else (
+      Buffer.add_char b s.[i];
+      go (i + 1))
+  in
+  go 0;
+  Buffer.contents b
+;;
+
+let test_syntax_operators () =
+  let build ~syntax =
+    let vb = Vertex.create () in
+    let vb, position = Vertex.attribute "position" Ty.vec3 vb in
+    let vb, v_color = Vertex.varying "v_color" Ty.vec3 vb in
+    let vbody =
+      if syntax
+      then
+        let open S.Syntax in
+        let* pe = E.normalize3 position in
+        let+ i = E.int 0 in
+        [ v_color <-- E.scale_v3 (E.float_of_int !.i) !.v_color
+        ; S.for_ i (E.int 0) (E.int 2) [ v_color <-- E.scale_v3 (E.float 1.01) !.v_color ]
+        ]
+      else
+        S.let_ (E.normalize3 position) (fun pe ->
+          S.var (E.int 0) (fun i ->
+            [ S.assign v_color (E.scale_v3 (E.float_of_int (S.read i)) (S.read v_color))
+            ; S.for_
+                i
+                (E.int 0)
+                (E.int 2)
+                [ S.assign v_color (E.scale_v3 (E.float 1.01) (S.read v_color)) ]
+            ]))
+    in
+    let vs = Vertex.body vb (fun _ -> vbody) in
+    let fb = Fragment.create () in
+    let fb, v_color_f = Fragment.varying "v_color" Ty.vec3 fb in
+    let fb, out = Fragment.output "out_color" Ty.vec4 fb in
+    let fs = Fragment.body fb [ S.assign out (E.vec4_of_vec3 v_color_f (E.float 1.0)) ] in
+    vs, fs
+  in
+  let vs_a, fs_a = build ~syntax:true in
+  let vs_b, fs_b = build ~syntax:false in
+  let glsl_a = compile_ok ~label:"syntax GLSL" ~backend:GLSL vs_a fs_a in
+  let glsl_b = compile_ok ~label:"manual GLSL" ~backend:GLSL vs_b fs_b in
+  let wgsl_a = compile_ok ~label:"syntax WGSL" ~backend:WGSL vs_a fs_a in
+  let wgsl_b = compile_ok ~label:"manual WGSL" ~backend:WGSL vs_b fs_b in
+  Alcotest.(check bool)
+    "GLSL: S.Syntax output identical to manual forms"
+    true
+    (normalize_let_names glsl_a.vertex = normalize_let_names glsl_b.vertex
+     && normalize_let_names glsl_a.fragment = normalize_let_names glsl_b.fragment);
+  Alcotest.(check bool)
+    "WGSL: S.Syntax output identical to manual forms"
+    true
+    (normalize_let_names wgsl_a.vertex = normalize_let_names wgsl_b.vertex
+     && normalize_let_names wgsl_a.fragment = normalize_let_names wgsl_b.fragment)
 ;;
 
 let test_fragment_coordinates_and_derivatives () =
@@ -1541,15 +1594,15 @@ and gen_block tg n env st =
       if k < 20
       then
         (* let-bound float *)
-        S.let_ Ty.float (gen_float 3 env st) (fun v -> go (i - 1) (env_add_f_local v env))
+        S.var (gen_float 3 env st) (fun v -> go (i - 1) (env_add_f_local v env))
       else if k < 38
       then
         (* let-bound vec3 *)
-        S.let_ Ty.vec3 (gen_vec3 3 env st) (fun v -> go (i - 1) (env_add_v3_local v env))
+        S.var (gen_vec3 3 env st) (fun v -> go (i - 1) (env_add_v3_local v env))
       else if k < 46
       then
         (* let-bound int *)
-        S.let_ Ty.int (gen_int 2 env st) (fun v -> go (i - 1) (env_add_i_local v env))
+        S.var (gen_int 2 env st) (fun v -> go (i - 1) (env_add_i_local v env))
       else if k < 58
       then (
         (* if/else *)
@@ -1560,8 +1613,8 @@ and gen_block tg n env st =
       then S.while_ (gen_bool 2 env st) (gen_loop tg env st) :: go (i - 1) env
       else if k < 78
       then
-        (* for loop: the loop variable comes from a let binding *)
-        S.let_ Ty.int (gen_int 1 env st) (fun iv ->
+        (* for loop: the loop variable comes from a var binding *)
+        S.var (gen_int 1 env st) (fun iv ->
           let env_i = env_add_i_local iv env in
           let stop = 1 + Random.State.int st 4 in
           S.for_ iv (E.int 0) (E.int stop) (gen_small tg env_i st) :: go (i - 1) env)
@@ -1752,6 +1805,10 @@ let () =
             `Quick
             test_wgsl_uniform_groups
         ; Alcotest.test_case "writable let-bound locals" `Slow test_writable_local
+        ; Alcotest.test_case
+            "S.Syntax operators match manual forms"
+            `Quick
+            test_syntax_operators
         ; Alcotest.test_case
             "fragment coordinates and derivatives"
             `Slow

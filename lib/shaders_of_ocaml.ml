@@ -31,9 +31,6 @@ type 'a expr = 'a Expr.t
 type 'a var = 'a Stmt.ref_
 type 'stage stmt = 'stage Stmt.stmt
 type 'stage block = 'stage stmt list
-type any_typ = Types.any_typ
-
-let any ty = Types.Any ty
 
 type backend = Transpile.backend =
   | GLSL
@@ -318,12 +315,6 @@ module E = struct
   let texture2d s uv = Expr.Texture2D (s, uv)
   let texture2d_lod s uv lod = Expr.Texture2D_lod (s, uv, lod)
   let texture_cube s dir = Expr.TextureCube (s, dir)
-
-  type packed_expr = Expr.packed
-
-  let pack x = Expr.Pack x
-  let call ty name args = Expr.Call (ty, name, args)
-  let param ty name = Expr.Var (ty, name)
 end
 
 (* ---- Statements ---- *)
@@ -331,7 +322,14 @@ module S = struct
   let counter = Atomic.make 0
   let fresh () = Printf.sprintf "_l%d" (Atomic.fetch_and_add counter 1 + 1)
 
-  let let_ ty init k =
+  let let_ init k =
+    let ty = Expr.ty init in
+    let name = fresh () in
+    Stmt.Let (ty, name, init) :: k (Expr.Var (ty, name))
+  ;;
+
+  let var init k =
+    let ty = Expr.ty init in
     let name = fresh () in
     Stmt.Let (ty, name, init) :: k (ty, name)
   ;;
@@ -348,11 +346,37 @@ module S = struct
   let return_ e = Stmt.Return e
   let return_unit = Stmt.Return_unit
 
-  let fn_def name params ret body =
-    Stmt.Fn_def { Stmt.fd_name = name; fd_params = params; fd_ret = ret; fd_body = body }
-  ;;
+  module Syntax = struct
+    let ( let* ) = let_
+    let ( let+ ) = var
+    let ( >>= ) = let_
+    let ( <-- ) = assign
+    let ( !. ) = read
+  end
+end
 
-  let fcall name args = Stmt.Fn_apply (name, args)
+(* ---- PPX / Fn plumbing (kept out of the public signature) ---- *)
+module Private = struct
+  type any_typ = Types.any_typ
+
+  let any ty = Types.Any ty
+
+  module E = struct
+    type packed_expr = Expr.packed
+
+    let pack x = Expr.Pack x
+    let call ty name args = Expr.Call (ty, name, args)
+    let param ty name = Expr.Var (ty, name)
+  end
+
+  module S = struct
+    let fn_def name params ret body =
+      Stmt.Fn_def
+        { Stmt.fd_name = name; fd_params = params; fd_ret = ret; fd_body = body }
+    ;;
+
+    let fcall name args = Stmt.Fn_apply (name, args)
+  end
 end
 
 (* ---- User-defined shader functions ---- *)

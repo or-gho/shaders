@@ -37,12 +37,6 @@ type 'a var
 (** A statement, indexed by the stage in which it is valid. *)
 type 'stage stmt
 
-(** Existential wrapper for a shader type, used in heterogeneous
-      parameter lists. PPX/Fn plumbing; prefer {!Fn.def*}. *)
-type any_typ
-
-val any : 'a ty -> any_typ
-
 (** A sequence of statements. *)
 type 'stage block = 'stage stmt list
 
@@ -305,20 +299,6 @@ module E : sig
   val texture2d : sampler2d expr -> vec2 expr -> vec4 expr
   val texture2d_lod : sampler2d expr -> vec2 expr -> float_s expr -> vec4 expr
   val texture_cube : sampler_cube expr -> vec3 expr -> vec4 expr
-
-  (** {2 User-defined function calls}
-
-      {!pack} and {!call} are the untyped plumbing used by the PPX
-      expander and {!Fn}; prefer {!Fn.def*} for typed helpers. *)
-
-  type packed_expr
-
-  val pack : 'a expr -> packed_expr
-  val call : 'r ty -> string -> packed_expr list -> 'r expr
-
-  (** [param ty name] reads a function parameter by name. Used by the
-        PPX expander for helper bodies. *)
-  val param : 'a ty -> string -> 'a expr
 end
 
 (** {1 Statements}
@@ -326,10 +306,15 @@ end
       Blocks are ordinary lists, so statements compose freely. *)
 
 module S : sig
-  (** [let_ ty init k] declares a fresh variable initialised to [init],
-        passes its handle to [k], and returns the declaration followed by
-        the statements [k] produces. *)
-  val let_ : 'a ty -> 'a expr -> ('a var -> 'stage block) -> 'stage block
+  (** [let_ init k] declares an immutable local initialised to [init];
+        the type is inferred from [init]. [k] receives the bound
+        expression directly — no {!read} needed. *)
+  val let_ : 'a expr -> ('a expr -> 'stage block) -> 'stage block
+
+  (** [var init k] declares a mutable local initialised to [init];
+        the type is inferred from [init]. [k] receives the variable
+        handle for {!read}/{!assign} (or {!for_}). *)
+  val var : 'a expr -> ('a var -> 'stage block) -> 'stage block
 
   val read : 'a var -> 'a expr
   val assign : 'a var -> 'a expr -> 'stage stmt
@@ -355,19 +340,19 @@ module S : sig
   (** [return_unit] returns from a [void] helper. *)
   val return_unit : 'stage stmt
 
-  (** [fn_def name params ret body] declares a top-level helper
-        function. [params] pairs each parameter's type with its shader
-        name; [ret] is [None] for [void]. Used by the PPX expander;
-        prefer {!Fn.def*}. *)
-  val fn_def
-    :  string
-    -> (any_typ * string) list
-    -> any_typ option
-    -> 'stage block
-    -> 'stage stmt
+  (** {2 Syntax helpers}
 
-  (** [fcall name args] calls a [void] helper as a statement. *)
-  val fcall : string -> E.packed_expr list -> 'stage stmt
+      Optional operators for terser shader bodies. [let*]/[>>=] are
+      {!let_}; [let+] is {!var}; [<--] is {!assign}; [!.] is {!read}.
+      Binding operators work in [let* x = e in ...] position. *)
+
+  module Syntax : sig
+    val ( let* ) : 'a expr -> ('a expr -> 'stage block) -> 'stage block
+    val ( let+ ) : 'a expr -> ('a var -> 'stage block) -> 'stage block
+    val ( >>= ) : 'a expr -> ('a expr -> 'stage block) -> 'stage block
+    val ( <-- ) : 'a var -> 'a expr -> 'stage stmt
+    val ( !. ) : 'a var -> 'a expr
+  end
 end
 
 (** {1 User-defined functions}
@@ -516,6 +501,44 @@ module Fn : sig
     -> ('a expr -> 'b expr -> 'c expr -> 'd expr -> 'stage block)
     -> (('a expr -> 'b expr -> 'c expr -> 'd expr -> 'stage stmt) -> 'stage block)
     -> 'stage block
+end
+
+(** {1 PPX / Fn plumbing}
+
+    Untyped helpers used by the PPX expander and {!Fn.def*}. Not part of
+    the ergonomic surface; prefer the typed APIs above. *)
+
+module Private : sig
+  (** Existential wrapper for a shader type, used in heterogeneous
+        parameter lists. *)
+  type any_typ
+
+  val any : 'a ty -> any_typ
+
+  module E : sig
+    type packed_expr
+
+    val pack : 'a expr -> packed_expr
+    val call : 'r ty -> string -> packed_expr list -> 'r expr
+
+    (** [param ty name] reads a function parameter by name. *)
+    val param : 'a ty -> string -> 'a expr
+  end
+
+  module S : sig
+    (** [fn_def name params ret body] declares a top-level helper
+          function. [params] pairs each parameter's type with its shader
+          name; [ret] is [None] for [void]. *)
+    val fn_def
+      :  string
+      -> (any_typ * string) list
+      -> any_typ option
+      -> 'stage block
+      -> 'stage stmt
+
+    (** [fcall name args] calls a [void] helper as a statement. *)
+    val fcall : string -> E.packed_expr list -> 'stage stmt
+  end
 end
 
 (** {1 Stages}
