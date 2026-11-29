@@ -157,6 +157,9 @@ type _ t =
   | Texture2DShadow : sampler2d_shadow t * vec3 t -> float_s t
   | TextureCube : sampler_cube t * vec3 t -> vec4 t
   | TexelFetch2D : sampler2d t * ivec2 t * int_s t -> vec4 t
+  (* ---------------- Fixed-size arrays ---------------- *)
+  | Arr_make : 'a farray Types.t * 'a t list -> 'a farray t
+  | Arr_get : 'a farray Types.t * 'a farray t * int_s t -> 'a t
   (* ---------------- User-defined function calls ---------------- *)
   | Call : 'a Types.t * string * packed list -> 'a t
 
@@ -293,6 +296,8 @@ let children (type a) (e : a t) : packed list =
   | Refract_v3 (a, b, c) -> [ Pack a; Pack b; Pack c ]
   | Clamp_f (a, b, c) | Mix_f (a, b, c) | Smoothstep_f (a, b, c) ->
     [ Pack a; Pack b; Pack c ]
+  | Arr_make (_, es) -> List.map (fun e -> Pack e) es
+  | Arr_get (_, a, i) -> [ Pack a; Pack i ]
   | Call (_, _, args) -> args
 ;;
 
@@ -304,6 +309,13 @@ let rec exists : type a. ('b. 'b t -> bool) -> a t -> bool =
           match pk with
           | Pack x -> exists p x)
        (children e)
+;;
+
+(* Element type descriptor of an array type — only [Array] constructors
+   can inhabit ['a farray Types.t]. *)
+let array_elem_ty : type a. a Types.farray Types.t -> a Types.t = function
+  | Types.Array (_, e) -> e
+  | _ -> assert false
 ;;
 
 (* Result type descriptor of an expression node, used by the façade to
@@ -450,5 +462,7 @@ let ty (type a) : a t -> a Types.t = function
   | Texture2DShadow (_, _) -> Types.Float
   | TextureCube (_, _) -> Types.Vec4
   | TexelFetch2D (_, _, _) -> Types.Vec4
+  | Arr_make (d, _) -> d
+  | Arr_get (d, _, _) -> array_elem_ty d
   | Call (ty, _, _) -> ty
 ;;

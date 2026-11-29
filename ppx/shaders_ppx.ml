@@ -27,6 +27,7 @@ type ty =
   | Mat3
   | Mat4
   | Sampler2d
+  | TArray of ty * int
 
 type expr =
   | EVar of Location.t * string
@@ -37,6 +38,8 @@ type expr =
   | EBinop of Location.t * string * expr * expr
   | EUnary of Location.t * string * expr
   | ESwizzle of Location.t * expr * string
+  | EIndex of Location.t * expr * expr
+  | EArrMake of Location.t * ty * expr list
 
 type stmt =
   | SAssign of Location.t * string * expr
@@ -53,6 +56,9 @@ type stmt =
   | SStep of Location.t * string * int
   | SSwizzleAssign of Location.t * string * string * expr
   | SSwizzleCompound of Location.t * string * string * string * expr
+  | SIndexAssign of Location.t * string * expr * expr
+  | SIndexCompound of Location.t * string * expr * string * expr
+  | SIndexStep of Location.t * string * expr * int
 
 type fndef =
   { f_name : string
@@ -161,9 +167,10 @@ let types_path = function
   | Mat3 -> "Ty.mat3"
   | Mat4 -> "Ty.mat4"
   | Sampler2d -> "Ty.sampler2d"
+  | TArray _ -> invalid_arg "types_path: array types are only valid for local variables"
 ;;
 
-let ty_name = function
+let rec ty_name = function
   | Float -> "float"
   | Int -> "int"
   | UInt -> "uint"
@@ -184,6 +191,7 @@ let ty_name = function
   | Mat3 -> "mat3"
   | Mat4 -> "mat4"
   | Sampler2d -> "sampler2D"
+  | TArray (e, n) -> ty_name e ^ "[" ^ string_of_int n ^ "]"
 ;;
 
 (* ------------------------------------------------------------------ *)
@@ -222,6 +230,8 @@ type token_kind =
   | TStarEq
   | TSlashEq
   | TComma
+  | TLBrack
+  | TRBrack
   | TEOF
 
 type token =
@@ -291,6 +301,12 @@ let tokenize loc s =
       | Some ')' ->
         advance ();
         TRParen
+      | Some '[' ->
+        advance ();
+        TLBrack
+      | Some ']' ->
+        advance ();
+        TRBrack
       | Some ',' ->
         advance ();
         TComma
@@ -584,6 +600,18 @@ and parse_primary st =
     | { tok = TIdent "false"; _ } -> EBool false
     | { tok = TIdent name; loc } ->
       (match peek st with
+       | { tok = TLBrack; _ } when is_type_name name ->
+         ignore (next st);
+         let n =
+           match next st with
+           | { tok = TInt n; _ } -> n
+           | { loc = nloc } -> raise_err nloc "shader: expected an array size"
+         in
+         if n <= 0 then raise_err loc "shader: array size must be positive";
+         expect st TRBrack "]";
+         expect st TLParen "(";
+         let args = parse_args st in
+         EArrMake (loc, TArray (ty_of_name loc name, n), args)
        | { tok = TLParen; _ } ->
          ignore (next st);
          let args = parse_args st in
@@ -595,14 +623,19 @@ and parse_primary st =
       e
     | { loc } -> raise_err loc "shader: expected an expression"
   in
-  parse_swizzles st base
+  parse_postfix st base
 
-and parse_swizzles st expr =
+and parse_postfix st expr =
   match peek st with
   | { tok = TDot; loc } ->
     ignore (next st);
     let field, _ = parse_ident st in
-    parse_swizzles st (ESwizzle (loc, expr, field))
+    parse_postfix st (ESwizzle (loc, expr, field))
+  | { tok = TLBrack; loc } ->
+    ignore (next st);
+    let idx = parse_expr st in
+    expect st TRBrack "]";
+    parse_postfix st (EIndex (loc, expr, idx))
   | _ -> expr
 
 and parse_args st =
@@ -688,8 +721,23 @@ and parse_stmt st =
     (match peek2 st with
      | { tok = TIdent _; _ } ->
        let type_tok = next st in
-       let d_ty = ty_of_name type_tok.loc s in
+       let base_ty = ty_of_name type_tok.loc s in
        let name, name_loc = parse_ident st in
+       let d_ty =
+         match peek st with
+         | { tok = TLBrack; _ } ->
+           ignore (next st);
+           let n =
+             match next st with
+             | { tok = TInt n; _ } -> n
+             | { loc = nloc } ->
+               raise_err nloc "shader: expected an array size after %S[" name
+           in
+           if n <= 0 then raise_err name_loc "shader: array size must be positive";
+           expect st TRBrack "]";
+           TArray (base_ty, n)
+         | _ -> base_ty
+       in
        expect st TEq "=";
        let e = parse_expr st in
        expect st TSemi ";";
@@ -703,6 +751,7 @@ and parse_stmt st =
        let args = parse_args st in
        expect st TSemi ";";
        SCallStmt (loc, name, args)
+     | { tok = TLBrack; _ } -> parse_index_stmt st loc name
      | { tok = TDot; _ } -> parse_swizzle_stmt st loc name
      | { tok = TPlusPlus; _ } ->
        ignore (next st);
@@ -747,6 +796,52 @@ and parse_assign st =
   let e = parse_expr st in
   expect st TSemi ";";
   SAssign (loc, name, e)
+
+(* [name[idx] ...] on the left of an assignment: [w[i] = e], [w[i] += e],
+   [w[i]++]. *)
+and parse_index_stmt st loc name =
+  ignore (next st);
+  ignore (next st);
+  let idx = parse_expr st in
+  expect st TRBrack "]";
+  match peek st with
+  | { tok = TEq; _ } ->
+    ignore (next st);
+    let e = parse_expr st in
+    expect st TSemi ";";
+    SIndexAssign (loc, name, idx, e)
+  | { tok = TPlusEq; _ } ->
+    ignore (next st);
+    let e = parse_expr st in
+    expect st TSemi ";";
+    SIndexCompound (loc, name, idx, "+", e)
+  | { tok = TMinusEq; _ } ->
+    ignore (next st);
+    let e = parse_expr st in
+    expect st TSemi ";";
+    SIndexCompound (loc, name, idx, "-", e)
+  | { tok = TStarEq; _ } ->
+    ignore (next st);
+    let e = parse_expr st in
+    expect st TSemi ";";
+    SIndexCompound (loc, name, idx, "*", e)
+  | { tok = TSlashEq; _ } ->
+    ignore (next st);
+    let e = parse_expr st in
+    expect st TSemi ";";
+    SIndexCompound (loc, name, idx, "/", e)
+  | { tok = TPlusPlus; _ } ->
+    ignore (next st);
+    expect st TSemi ";";
+    SIndexStep (loc, name, idx, 1)
+  | { tok = TMinusMinus; _ } ->
+    ignore (next st);
+    expect st TSemi ";";
+    SIndexStep (loc, name, idx, -1)
+  | { loc = tloc } ->
+    raise_err
+      tloc
+      "shader: expected '=', '+=', '-=', '*=', '/=', '++' or '--' after index"
 
 (* [name.mask] on the left of an assignment: [v.xy = e], [v.x += e],
    [v.z--].  The mask is a single identifier ([xy], [rgb], [w], ...). *)
@@ -1315,6 +1410,52 @@ let rec type_expr
         | Some fn -> result_ty_of_fn fn, e_apply (e_fun fn) arg_exprs
         | None ->
           raise_err loc "shader: unsupported call %s/%d" name (List.length arg_tys)))
+  | EIndex (loc, arr, idx) ->
+    let aty, ae =
+      type_expr ~handles ~position_handle ~kind ~locals ~fntbl ~in_helper tbl arr
+    in
+    let ity, ie =
+      type_expr ~handles ~position_handle ~kind ~locals ~fntbl ~in_helper tbl idx
+    in
+    if ity <> Int
+    then raise_err loc "shader: array index must have type int, got %s" (ty_name ity);
+    (match aty with
+     | TArray (elem, _) -> elem, e_apply (e_fun "E.index") [ ae; ie ]
+     | _ -> raise_err loc "shader: cannot index value of type %s" (ty_name aty))
+  | EArrMake (loc, arr_ty, args) ->
+    let elem, n =
+      match arr_ty with
+      | TArray (e, n) -> e, n
+      | _ -> assert false
+    in
+    let typed_args =
+      List.map
+        (type_expr ~handles ~position_handle ~kind ~locals ~fntbl ~in_helper tbl)
+        args
+    in
+    if List.length typed_args <> n
+    then
+      raise_err
+        loc
+        "shader: array constructor expects %d argument(s), got %d"
+        n
+        (List.length typed_args);
+    List.iter
+      (fun (et, _) ->
+         if et <> elem
+         then
+           raise_err
+             loc
+             "shader: array element type mismatch: expected %s, got %s"
+             (ty_name elem)
+             (ty_name et))
+      typed_args;
+    ( arr_ty
+    , e_apply
+        (e_fun "E.array")
+        [ e_apply (e_fun "Ty.array") [ e_int n; e_fun (types_path elem) ]
+        ; Ast_builder.Default.elist ~loc:Location.none (List.map snd typed_args)
+        ] )
   | ESwizzle (loc, value, field) ->
     let value_ty, value_expr =
       type_expr ~handles ~position_handle ~kind ~locals ~fntbl ~in_helper tbl value
@@ -1501,6 +1642,21 @@ let resolve_assign_target kind tbl handles locals position_handle ~in_helper loc
          if name = "gl_Position" then position_handle else Hashtbl.find handles name
        in
        b_ty, Ast_builder.Default.evar ~loc h, e_var loc b_ty h)
+;;
+
+(* Resolve [name] in [name[idx] ...] to (element type, var-handle expr).
+   Arrays are locals-only, so stage declarations are always rejected. *)
+let resolve_array_local tbl locals loc name =
+  match find_local locals name with
+  | Some (LLocal (_, TArray (elem, _), handle)) ->
+    elem, Ast_builder.Default.evar ~loc handle
+  | Some (LLocal _) -> raise_err loc "shader: %S is not an array" name
+  | Some (LForVar _) -> raise_err loc "shader: %S is not an array" name
+  | Some (LParam _) -> raise_err loc "shader: cannot assign to parameter %S" name
+  | None ->
+    if Hashtbl.mem tbl name
+    then raise_err loc "shader: %S is not a local array variable" name;
+    raise_err loc "shader: unbound identifier %S" name
 ;;
 
 (* Rewrite [continue]s belonging to a general for-loop (while-lowered)
@@ -1718,6 +1874,79 @@ let rec emit_stmt
           (ty_name target_ty)
     in
     e_apply (e_fun "S.assign") [ lhs; e_apply (e_fun fn) [ read_e; lit_e ] ]
+  | SIndexAssign (loc, name, idx, rhs) ->
+    let elem, handle_e = resolve_array_local tbl locals loc name in
+    let idx_ty, idx_e =
+      type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl idx
+    in
+    if idx_ty <> Int
+    then raise_err loc "shader: array index must have type int, got %s" (ty_name idx_ty);
+    let rhs_ty, rhs_e =
+      type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl rhs
+    in
+    if rhs_ty <> elem
+    then
+      raise_err
+        loc
+        "shader: assignment type mismatch for %S[...]: expected %s, got %s"
+        name
+        (ty_name elem)
+        (ty_name rhs_ty);
+    e_apply (e_fun "S.assign_index") [ handle_e; idx_e; rhs_e ]
+  | SIndexCompound (loc, name, idx, op, rhs) ->
+    let elem, handle_e = resolve_array_local tbl locals loc name in
+    let idx_ty, idx_e =
+      type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl idx
+    in
+    if idx_ty <> Int
+    then raise_err loc "shader: array index must have type int, got %s" (ty_name idx_ty);
+    (* Reuse the EBinop table for the read-modify-write so operator/type
+       rules match ordinary expressions.  [idx] is emitted twice (pure,
+       side-effect-free) — once as the assign index, once inside the read. *)
+    let res_ty, combo_e =
+      type_expr
+        ~handles
+        ~locals
+        ~position_handle
+        ~kind
+        ~fntbl
+        ~in_helper
+        tbl
+        (EBinop (loc, op, EIndex (loc, EVar (loc, name), idx), rhs))
+    in
+    if res_ty <> elem
+    then
+      raise_err
+        loc
+        "shader: compound assignment on %S[...] has incompatible result type %s"
+        name
+        (ty_name res_ty);
+    e_apply (e_fun "S.assign_index") [ handle_e; idx_e; combo_e ]
+  | SIndexStep (loc, name, idx, delta) ->
+    let elem, handle_e = resolve_array_local tbl locals loc name in
+    let lit_e, fn =
+      match elem, delta > 0 with
+      | Int, true -> e_apply (e_fun "E.int") [ e_int 1 ], "E.add_i"
+      | Int, false -> e_apply (e_fun "E.int") [ e_int 1 ], "E.sub_i"
+      | Float, true -> e_apply (e_fun "E.float") [ e_float 1.0 ], "E.add_f"
+      | Float, false -> e_apply (e_fun "E.float") [ e_float 1.0 ], "E.sub_f"
+      | _ ->
+        raise_err
+          loc
+          "shader: ++/-- only valid on int or float array elements, got %s"
+          (ty_name elem)
+    in
+    let idx_ty, idx_e =
+      type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl idx
+    in
+    if idx_ty <> Int
+    then raise_err loc "shader: array index must have type int, got %s" (ty_name idx_ty);
+    let read_e =
+      e_apply (e_fun "E.index") [ e_apply (e_fun "S.read") [ handle_e ]; idx_e ]
+    in
+    e_apply
+      (e_fun "S.assign_index")
+      [ handle_e; idx_e; e_apply (e_fun fn) [ read_e; lit_e ] ]
 
 (* Emit a whole block as an expression of type ['stage stmt list].
    [locals] is the in-scope local environment; [declared] tracks the names

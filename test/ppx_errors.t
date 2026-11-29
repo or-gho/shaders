@@ -513,3 +513,124 @@ Swizzle writes to stage globals inside helper functions are rejected.
   Error: shader: cannot assign to "v" inside a helper function; pass it as a
          parameter
   [2]
+
+Array constructor arity must match the declared size.
+
+  $ cat > c43.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { float w[2] = float[2](1.0, 2.0, 3.0); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c43.ml
+  File "c43.ml", line 1, characters 49-54:
+  1 | let _ = [%shader.fragment {| void { float w[2] = float[2](1.0, 2.0, 3.0); } |}];;
+                                                       ^^^^^
+  Error: shader: array constructor expects 2 argument(s), got 3
+  [2]
+
+Array indices must have type int.
+
+  $ cat > c44.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { float w[2] = float[2](1.0, 2.0); float x = w[0.5]; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c44.ml
+  File "c44.ml", line 1, characters 80-81:
+  1 | let _ = [%shader.fragment {| void { float w[2] = float[2](1.0, 2.0); float x = w[0.5]; } |}];;
+                                                                                      ^
+  Error: shader: array index must have type int, got float
+  [2]
+
+Array constructor elements must match the element type.
+
+  $ cat > c45.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { int w[2] = int[2](1, 2.0); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c45.ml
+  File "c45.ml", line 1, characters 47-50:
+  1 | let _ = [%shader.fragment {| void { int w[2] = int[2](1, 2.0); } |}];;
+                                                     ^^^
+  Error: shader: array element type mismatch: expected int, got float
+  [2]
+
+Index assignment requires an array local.
+
+  $ cat > c46.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { float x = 1.0; x[0] = 2.0; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c46.ml
+  File "c46.ml", line 1, characters 51-52:
+  1 | let _ = [%shader.fragment {| void { float x = 1.0; x[0] = 2.0; } |}];;
+                                                         ^
+  Error: shader: "x" is not an array
+  [2]
+
+Indexing a stage declaration is rejected (arrays are locals-only).
+
+  $ cat > c47.ml <<'EOF'
+  > let _ = [%shader.fragment {| uniform u : float; void { u[0] = 1.0; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c47.ml
+  File "c47.ml", line 1, characters 55-56:
+  1 | let _ = [%shader.fragment {| uniform u : float; void { u[0] = 1.0; } |}];;
+                                                             ^
+  Error: shader: "u" is not a local array variable
+  [2]
+
+Zero-sized arrays are rejected.
+
+  $ cat > c48.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { float w[0] = float[0](); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c48.ml
+  File "c48.ml", line 1, characters 42-43:
+  1 | let _ = [%shader.fragment {| void { float w[0] = float[0](); } |}];;
+                                                ^
+  Error: shader: array size must be positive
+  [2]
+
+++/-- on non-scalar array elements are rejected.
+
+  $ cat > c49.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { vec3 p[2] = vec3[2](vec3(0.0), vec3(0.0)); p[0]++; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c49.ml
+  File "c49.ml", line 1, characters 79-80:
+  1 | let _ = [%shader.fragment {| void { vec3 p[2] = vec3[2](vec3(0.0), vec3(0.0)); p[0]++; } |}];;
+                                                                                     ^
+  Error: shader: ++/-- only valid on int or float array elements, got vec3
+  [2]
+
+Indexing a non-array expression is rejected.
+
+  $ cat > c50.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { float x = 1.0; float y = x[0]; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c50.ml
+  File "c50.ml", line 1, characters 62-63:
+  1 | let _ = [%shader.fragment {| void { float x = 1.0; float y = x[0]; } |}];;
+                                                                    ^
+  Error: shader: cannot index value of type float
+  [2]
+
+Element assignment type mismatches are rejected.
+
+  $ cat > c51.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { float w[2] = float[2](1.0, 2.0); w[0] = vec3(1.0); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c51.ml
+  File "c51.ml", line 1, characters 69-70:
+  1 | let _ = [%shader.fragment {| void { float w[2] = float[2](1.0, 2.0); w[0] = vec3(1.0); } |}];;
+                                                                           ^
+  Error: shader: assignment type mismatch for "w"[...]: expected float, got
+         vec3
+  [2]
+
+Array types are not valid in stage interface declarations.
+
+  $ cat > c52.ml <<'EOF'
+  > let _ = [%shader.fragment {| uniform w : float[4]; void { } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c52.ml
+  File "c52.ml", line 1, characters 46-47:
+  1 | let _ = [%shader.fragment {| uniform w : float[4]; void { } |}];;
+                                                    ^
+  Error: shader: expected ;
+  [2]

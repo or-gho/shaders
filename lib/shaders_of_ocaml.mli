@@ -34,6 +34,11 @@ type 'a expr
       through {!S.read} and {!S.assign}; the user never types its name. *)
 type 'a var
 
+(** Phantom for a fixed-size array of shader type ['a]. Arrays are only
+    valid as function-local variables — not attributes, uniforms,
+    varyings, outputs, or helper parameters/returns. *)
+type 'a farray
+
 (** A statement, indexed by the stage in which it is valid. *)
 type 'stage stmt
 
@@ -169,6 +174,12 @@ module Ty : sig
   val sampler3d : sampler3d ty
   val sampler_cube : sampler_cube ty
   val sampler2d_shadow : sampler2d_shadow ty
+
+  (** [array n elem] is the type of a fixed-size array of [n] elements of
+      type [elem]. [n] must be positive and [elem] must not itself be an
+      array (nested arrays are not supported). Arrays are only valid as
+      function-local variables. *)
+  val array : int -> 'a ty -> 'a farray ty
 end
 
 (** {1 Expressions} *)
@@ -307,6 +318,15 @@ module E : sig
   val texture2d_lod : sampler2d expr -> vec2 expr -> float_s expr -> vec4 expr
   val texture_cube : sampler_cube expr -> vec3 expr -> vec4 expr
 
+  (** {2 Fixed-size arrays}
+
+      [array (Ty.array n elem) es] builds an array literal; the number of
+      elements must equal [n]. [index a i] reads element [i] of array
+      [a]. *)
+
+  val array : 'a farray ty -> 'a expr list -> 'a farray expr
+  val index : 'a farray expr -> int_s expr -> 'a expr
+
   (** {2 Scoped math operators}
 
       Open a submodule locally for GLSL-like math: [E.V3.( ... )].
@@ -414,6 +434,11 @@ module S : sig
 
   val read : 'a var -> 'a expr
   val assign : 'a var -> 'a expr -> 'stage stmt
+
+  (** [assign_index a i e] writes [e] to element [i] of the mutable array
+        variable [a]. *)
+  val assign_index : 'a farray var -> int_s expr -> 'a expr -> 'stage stmt
+
   val if_ : bool_s expr -> then_:'stage block -> else_:'stage block -> 'stage stmt
   val while_ : bool_s expr -> 'stage block -> 'stage stmt
 

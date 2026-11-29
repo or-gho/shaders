@@ -251,6 +251,62 @@ let ppx_swizzle_fragment =
        } |}]
 ;;
 
+(* Fixed-size local arrays via the pure eDSL: Ty.array/E.array/E.index/
+   S.assign_index over float and vec3 element types. *)
+let edsl_arrays_fragment =
+  let fb = Fragment.create () in
+  let fb, o = Fragment.output "frag_color" Ty.vec4 fb in
+  Fragment.body
+    fb
+    (S.var
+       (E.array (Ty.array 3 Ty.float) [ E.float 0.5; E.float 0.25; E.float 0.125 ])
+       (fun w ->
+          S.var
+            (E.array
+               (Ty.array 2 Ty.vec3)
+               [ E.vec3 (E.float 1.0) (E.float 0.0) (E.float 0.0)
+               ; E.vec3 (E.float 0.0) (E.float 1.0) (E.float 0.0)
+               ])
+            (fun pal ->
+               [ S.assign_index w (E.int 2) (E.float 1.0)
+               ; S.assign_index
+                   pal
+                   (E.int 1)
+                   (E.vec3 (E.float 0.0) (E.float 0.0) (E.float 1.0))
+               ; S.assign
+                   o
+                   (E.vec4
+                      (E.add_f
+                         (E.index (S.read w) (E.int 0))
+                         (E.index (S.read w) (E.int 1)))
+                      (E.v3x (E.index (S.read pal) (E.int 0)))
+                      (E.v3y (E.index (S.read pal) (E.int 1)))
+                      (E.index (S.read w) (E.int 2)))
+               ])))
+;;
+
+(* Fixed-size local arrays in PPX: [T name[N] = T[N](...)], [w[i]] reads,
+   [w[i] = e], [w[i] op= e], and [w[i]++/--] across float, vec3, and int
+   element types. *)
+let ppx_arrays_fragment =
+  [%shader.fragment
+    {| void {
+         float w[4] = float[4](0.4, 0.3, 0.2, 0.1);
+         vec3 pal[2] = vec3[2](vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0));
+         int cnt[3] = int[3](1, 2, 3);
+         float acc = 0.0;
+         for (int i = 0; i < 4; i++) {
+           acc += w[i];
+           w[i] += 0.01;
+           w[0]++;
+         }
+         pal[1] = vec3(0.0, 0.0, 1.0);
+         cnt[2]++;
+         cnt[0] += 2;
+         frag_color = vec4(acc, float(cnt[0]) * 0.01, pal[1].z, w[3]);
+       } |}]
+;;
+
 let ppx_extended_vertex =
   [%shader.vertex
     {| attribute position : vec3;
@@ -835,6 +891,41 @@ let test_ppx_swizzle_writes () =
   validate_glsl_program ~label:"ppx swizzle GLSL" glsl;
   validate_glsl_es_program ~label:"ppx swizzle GLSL ES" glsl_es;
   validate_wgsl_program ~label:"ppx swizzle WGSL" wgsl
+;;
+
+(* Fixed-size local arrays: PPX [T name[N] = T[N](...)] / [w[i]] /
+   element assignment+compound+step syntax and the eDSL
+   Ty.array/E.array/E.index/S.assign_index surface, validated by naga
+   and glslangValidator on all three backends. *)
+let test_local_arrays () =
+  let glsl =
+    compile_ok ~label:"arrays GLSL" ~backend:GLSL trivial_vertex ppx_arrays_fragment
+  in
+  let glsl_es =
+    compile_ok ~label:"arrays GLSL ES" ~backend:GLSL_ES trivial_vertex ppx_arrays_fragment
+  in
+  let wgsl =
+    compile_ok ~label:"arrays WGSL" ~backend:WGSL trivial_vertex ppx_arrays_fragment
+  in
+  let edsl_glsl =
+    compile_ok ~label:"arrays eDSL GLSL" ~backend:GLSL trivial_vertex edsl_arrays_fragment
+  in
+  let edsl_wgsl =
+    compile_ok ~label:"arrays eDSL WGSL" ~backend:WGSL trivial_vertex edsl_arrays_fragment
+  in
+  Alcotest.(check bool)
+    "GLSL emits C-style array decls"
+    true
+    (contains_sub glsl.fragment "[4] = float[4](");
+  Alcotest.(check bool)
+    "WGSL emits array<T, N> types"
+    true
+    (contains_sub wgsl.fragment "array<f32, 4>");
+  validate_glsl_program ~label:"arrays GLSL" glsl;
+  validate_glsl_es_program ~label:"arrays GLSL ES" glsl_es;
+  validate_wgsl_program ~label:"arrays WGSL" wgsl;
+  validate_glsl_program ~label:"arrays eDSL GLSL" edsl_glsl;
+  validate_wgsl_program ~label:"arrays eDSL WGSL" edsl_wgsl
 ;;
 
 (* PPX ergonomics: local let bindings, unary minus, vec*vec / vec/vec,
@@ -1992,6 +2083,10 @@ let () =
             "swizzle writes, compound swizzles, ++ on components"
             `Slow
             test_ppx_swizzle_writes
+        ; Alcotest.test_case
+            "fixed-size local arrays (PPX + eDSL)"
+            `Slow
+            test_local_arrays
         ] )
     ; ( "backends"
       , [ Alcotest.test_case "WGSL produces non-empty output" `Quick test_wgsl_non_empty

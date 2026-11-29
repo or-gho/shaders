@@ -402,6 +402,12 @@ module Glsl = struct
     | Expr.TextureCube (s, d) -> "texture(" ^ go p_low s ^ ", " ^ go p_low d ^ ")"
     | Expr.TexelFetch2D (s, c, l) ->
       "texelFetch(" ^ go p_low s ^ ", " ^ go p_low c ^ ", " ^ go p_low l ^ ")"
+    | Expr.Arr_make (d, es) ->
+      Types.glsl_name d
+      ^ "("
+      ^ String.concat ", " (List.map (fun e -> go p_low e) es)
+      ^ ")"
+    | Expr.Arr_get (_, a, i) -> go p_low a ^ "[" ^ go p_low i ^ "]"
     | Expr.Call (_, name, args) ->
       fn_name name
       ^ "("
@@ -422,10 +428,34 @@ module Glsl = struct
     let seq n ss = String.concat "" (List.map (stmt ~indent:n) ss) in
     match s with
     | Stmt.Assign ((_, name), e) -> p1 ^ name ^ " = " ^ expr e ^ ";\n"
+    | Stmt.Assign_index ((_, name), i, e) ->
+      p1 ^ name ^ "[" ^ expr i ^ "] = " ^ expr e ^ ";\n"
     | Stmt.Let (typ, name, e) ->
-      p1 ^ Types.glsl_name typ ^ " " ^ name ^ " = " ^ expr e ^ ";\n"
+      (match typ with
+       | Types.Array (n, elem) ->
+         p1
+         ^ Types.glsl_name elem
+         ^ " "
+         ^ name
+         ^ "["
+         ^ string_of_int n
+         ^ "] = "
+         ^ expr e
+         ^ ";\n"
+       | _ -> p1 ^ Types.glsl_name typ ^ " " ^ name ^ " = " ^ expr e ^ ";\n")
     | Stmt.Decl_var (typ, name, e) ->
-      p1 ^ Types.glsl_name typ ^ " " ^ name ^ " = " ^ expr e ^ ";\n"
+      (match typ with
+       | Types.Array (n, elem) ->
+         p1
+         ^ Types.glsl_name elem
+         ^ " "
+         ^ name
+         ^ "["
+         ^ string_of_int n
+         ^ "] = "
+         ^ expr e
+         ^ ";\n"
+       | _ -> p1 ^ Types.glsl_name typ ^ " " ^ name ^ " = " ^ expr e ^ ";\n")
     | Stmt.Expr_stmt e -> p1 ^ expr e ^ ";\n"
     | Stmt.If (c, thn, els) ->
       if els = []
@@ -910,6 +940,9 @@ module Wgsl = struct
       "textureSample(" ^ go0 s ^ ", " ^ sampler_name s ^ ", " ^ go0 d ^ ")"
     | Expr.TexelFetch2D (s, c, l) ->
       "textureLoad(" ^ go0 s ^ ", " ^ go0 c ^ ", " ^ go0 l ^ ")"
+    | Expr.Arr_make (d, es) ->
+      Types.wgsl_name d ^ "(" ^ String.concat ", " (List.map go0 es) ^ ")"
+    | Expr.Arr_get (_, a, i) -> go0 a ^ "[" ^ go0 i ^ "]"
     | Expr.Call (_, name, args) ->
       fn_name name
       ^ "("
@@ -930,6 +963,8 @@ module Wgsl = struct
     let seq n ss = String.concat "" (List.map (stmt ~indent:n scope) ss) in
     match s with
     | Stmt.Assign ((_, name), e) -> p1 ^ ref_of scope name ^ " = " ^ expr scope e ^ ";\n"
+    | Stmt.Assign_index ((_, name), i, e) ->
+      p1 ^ ref_of scope name ^ "[" ^ expr scope i ^ "] = " ^ expr scope e ^ ";\n"
     | Stmt.Let (typ, name, e) ->
       p1 ^ "var " ^ name ^ ": " ^ Types.wgsl_name typ ^ " = " ^ expr scope e ^ ";\n"
     | Stmt.Decl_var (typ, name, e) ->

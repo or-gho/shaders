@@ -17,6 +17,7 @@ type 'stage fn_decl =
 and 'stage stmt =
   (* imperative *)
   | Assign : 'a ref_ * 'a Expr.t -> 'stage stmt
+  | Assign_index : 'a farray ref_ * int_s Expr.t * 'a Expr.t -> 'stage stmt
   | Let : 'a Types.t * string * 'a Expr.t -> 'stage stmt
   | Decl_var : 'a Types.t * string * 'a Expr.t -> 'stage stmt
   | Expr_stmt : _ Expr.t -> 'stage stmt
@@ -54,6 +55,7 @@ and stmt : type d. ('a. 'a Expr.t -> bool) -> ('b. 'b stmt -> bool) -> d stmt ->
   ||
   match s with
   | Assign (_, e) -> Expr.exists ep e
+  | Assign_index (_, i, e) -> Expr.exists ep i || Expr.exists ep e
   | Let (_, _, e) -> Expr.exists ep e
   | Decl_var (_, _, e) -> Expr.exists ep e
   | Expr_stmt e -> Expr.exists ep e

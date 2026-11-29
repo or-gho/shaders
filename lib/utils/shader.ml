@@ -214,23 +214,37 @@ let check_name kind name (existing : string list) =
 let create_vertex () = empty_builder ()
 let create_fragment () = empty_builder ()
 
+let check_not_array kind name ty =
+  if Types.is_array ty
+  then
+    invalid_arg
+      (Printf.sprintf
+         "Shader: %s %S: arrays are only supported for local variables"
+         kind
+         name)
+;;
+
 let with_attribute name ty b =
   check_name "attribute" name (decl_names b);
+  check_not_array "attribute" name ty;
   { b with b_attrs = (Any ty, name) :: b.b_attrs }, (ty, name)
 ;;
 
 let with_uniform name ty b =
   check_name "uniform" name (decl_names b);
+  check_not_array "uniform" name ty;
   { b with b_unifs = (Any ty, name) :: b.b_unifs }, (ty, name)
 ;;
 
 let with_varying name ty b =
   check_name "varying" name (decl_names b);
+  check_not_array "varying" name ty;
   { b with b_varys = (Any ty, name) :: b.b_varys }, (ty, name)
 ;;
 
 let with_output name ty b =
   check_name "output" name (decl_names b);
+  check_not_array "output" name ty;
   { b with b_outs = (Any ty, name) :: b.b_outs }, (ty, name)
 ;;
 

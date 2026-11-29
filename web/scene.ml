@@ -204,13 +204,12 @@ let procedural_fragment_shader =
          float gy = frag_coord().y / 28.0;
          float sx = grid_axis(gx, fwidth(gx), dpdx(gx));
          float sy = grid_axis(gy, fwidth(gy), dpdy(gy));
-         float weight = 0.25;
+         float wts[3] = float[3](0.25, 0.125, 0.0625);
          for (int o = 1; o < 3; o++) {
            float fx = gx * float(o);
            float fy = gy * float(o);
-           sx += grid_axis(fx, fwidth(fx), dpdx(fx)) * weight;
-           sy += grid_axis(fy, fwidth(fy), dpdy(fy)) * weight;
-           weight /= 2.0;
+           sx += grid_axis(fx, fwidth(fx), dpdx(fx)) * wts[o - 1];
+           sy += grid_axis(fy, fwidth(fy), dpdy(fy)) * wts[o - 1];
          }
          frag_color = vec4(
            v_color * max(sx, sy)

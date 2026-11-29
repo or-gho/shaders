@@ -25,6 +25,9 @@ type sampler3d = Types.sampler3d
 type sampler_cube = Types.sampler_cube
 type sampler2d_shadow = Types.sampler2d_shadow
 
+(* Phantom for fixed-size arrays (locals only). *)
+type 'a farray = 'a Types.farray
+
 (* ---- Core types ---- *)
 type 'a ty = 'a Types.t
 type 'a expr = 'a Expr.t
@@ -126,6 +129,7 @@ let reflection_type (Shader.Any ty) =
   | Types.Sampler2DShadow -> Sampler2d_shadow
   | Types.ISampler2D -> Isampler2d
   | Types.USampler2D -> Usampler2d
+  | Types.Array _ -> assert false (* arrays are locals-only; never reflected *)
 ;;
 
 let attribute_location_width = function
@@ -208,6 +212,12 @@ module Ty = struct
   let sampler3d = Types.Sampler3D
   let sampler_cube = Types.SamplerCube
   let sampler2d_shadow = Types.Sampler2DShadow
+
+  let array n elem =
+    if n <= 0 then invalid_arg "Ty.array: size must be positive";
+    if Types.is_array elem then invalid_arg "Ty.array: nested arrays are not supported";
+    Types.Array (n, elem)
+  ;;
 end
 
 (* ---- Expressions ---- *)
@@ -316,6 +326,21 @@ module E = struct
   let texture2d_lod s uv lod = Expr.Texture2D_lod (s, uv, lod)
   let texture_cube s dir = Expr.TextureCube (s, dir)
 
+  let array (d : 'a farray ty) es =
+    let n =
+      match d with
+      | Types.Array (n, _) -> n
+      | _ -> assert false
+    in
+    if List.length es <> n
+    then invalid_arg "E.array: element count does not match array size";
+    Expr.Arr_make (d, es)
+  ;;
+
+  let index (a : 'a farray expr) (i : int_s expr) : 'a expr =
+    Expr.Arr_get (Expr.ty a, a, i)
+  ;;
+
   module F = struct
     let ( + ) = add_f
     let ( - ) = sub_f
@@ -407,6 +432,7 @@ module S = struct
 
   let read ((ty, name) : 'a var) : 'a expr = Expr.Var (ty, name)
   let assign v e = Stmt.Assign (v, e)
+  let assign_index v i e = Stmt.Assign_index (v, i, e)
   let if_ c ~then_ ~else_ = Stmt.If (c, then_, else_)
   let while_ c body = Stmt.While (c, body)
   let for_ v start stop body = Stmt.For (v, start, stop, body)
@@ -455,7 +481,16 @@ end
 module Fn = struct
   let param i = "_p" ^ string_of_int i
 
+  let check_local_only what (Types.Any ty) =
+    if Types.is_array ty
+    then
+      invalid_arg
+        (Printf.sprintf "Fn.%s: arrays are only supported for local variables" what)
+  ;;
+
   let decl name params ret body =
+    List.iter (fun (t, _) -> check_local_only "parameter" t) params;
+    Option.iter (check_local_only "return type") ret;
     Stmt.Fn_def { Stmt.fd_name = name; fd_params = params; fd_ret = ret; fd_body = body }
   ;;
 

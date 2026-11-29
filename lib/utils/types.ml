@@ -29,6 +29,11 @@ type sampler2d_shadow
 type isampler2d
 type usampler2d
 
+(* Phantom for a fixed-size array of elements of phantom type ['a].
+   Needs a (never-constructed) constructor so the GADT index below can
+   deduce ['a] from ['a farray]. *)
+type 'a farray = FArray
+
 (* ------------------------------------------------------------------ *)
 (* Type GADT                                                          *)
 (* ------------------------------------------------------------------ *)
@@ -67,12 +72,14 @@ type _ t =
   | Sampler2DShadow : sampler2d_shadow t
   | ISampler2D : isampler2d t
   | USampler2D : usampler2d t
+  (* fixed-size arrays (function-local variables only) *)
+  | Array : int * 'a t -> 'a farray t
 
 (* ------------------------------------------------------------------ *)
 (* Codegen: GLSL name. WGSL override handled by the transpiler.       *)
 (* ------------------------------------------------------------------ *)
 
-let glsl_name : type a. a t -> string = function
+let rec glsl_name : type a. a t -> string = function
   | Float -> "float"
   | Int -> "int"
   | UInt -> "uint"
@@ -99,10 +106,11 @@ let glsl_name : type a. a t -> string = function
   | Sampler2DShadow -> "sampler2DShadow"
   | ISampler2D -> "isampler2D"
   | USampler2D -> "usampler2D"
+  | Array (n, e) -> glsl_name e ^ "[" ^ string_of_int n ^ "]"
 ;;
 
 (* WGSL name — for the same type, WGSL syntax differs *)
-let wgsl_name : type a. a t -> string = function
+let rec wgsl_name : type a. a t -> string = function
   | Float -> "f32"
   | Int -> "i32"
   | UInt -> "u32"
@@ -129,6 +137,13 @@ let wgsl_name : type a. a t -> string = function
   | Sampler2DShadow -> "texture_depth_2d"
   | ISampler2D -> "texture_2d<i32>"
   | USampler2D -> "texture_2d<u32>"
+  | Array (n, e) -> "array<" ^ wgsl_name e ^ ", " ^ string_of_int n ^ ">"
+;;
+
+(* True for fixed-size array types (rejected at stage interfaces). *)
+let is_array : type a. a t -> bool = function
+  | Array _ -> true
+  | _ -> false
 ;;
 
 (* ------------------------------------------------------------------ *)
