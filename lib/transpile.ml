@@ -63,6 +63,16 @@ let split_fns body =
 
 (* [Expr.packed] is existential; consumers match [Expr.Pack] inline and
    feed the inner expression to a GADT-polymorphic function. *)
+let packed_args : ('a. 'a Expr.t -> string) -> Expr.packed list -> string =
+  fun emit args ->
+  String.concat
+    ", "
+    (List.map
+       (fun a ->
+          match a with
+          | Expr.Pack e -> emit e)
+       args)
+;;
 
 (* ================================================================== *)
 (* Layout: single source of truth for attribute locations and          *)
@@ -409,16 +419,7 @@ module Glsl = struct
       ^ ")"
     | Expr.Arr_get (_, a, i) -> go p_low a ^ "[" ^ go p_low i ^ "]"
     | Expr.Call (_, name, args) ->
-      fn_name name
-      ^ "("
-      ^ String.concat
-          ", "
-          (List.map
-             (fun a ->
-                match a with
-                | Expr.Pack e -> go p_low e)
-             args)
-      ^ ")"
+      fn_name name ^ "(" ^ packed_args (fun e -> go p_low e) args ^ ")"
   ;;
 
   let rec stmt : type a. indent:int -> a Stmt.stmt -> string =
@@ -504,17 +505,7 @@ module Glsl = struct
     | Stmt.Return e -> p1 ^ "return " ^ expr e ^ ";\n"
     | Stmt.Return_unit -> p1 ^ "return;\n"
     | Stmt.Fn_apply (name, args) ->
-      p1
-      ^ fn_name name
-      ^ "("
-      ^ String.concat
-          ", "
-          (List.map
-             (fun a ->
-                match a with
-                | Expr.Pack e -> expr e)
-             args)
-      ^ ");\n"
+      p1 ^ fn_name name ^ "(" ^ packed_args (fun e -> expr e) args ^ ");\n"
     | Stmt.Fn_def _ -> invalid_arg "transpile: function definitions must be top-level"
   ;;
 
@@ -931,16 +922,7 @@ module Wgsl = struct
       Types.wgsl_name d ^ "(" ^ String.concat ", " (List.map go0 es) ^ ")"
     | Expr.Arr_get (_, a, i) -> go0 a ^ "[" ^ go0 i ^ "]"
     | Expr.Call (_, name, args) ->
-      fn_name name
-      ^ "("
-      ^ String.concat
-          ", "
-          (List.map
-             (fun a ->
-                match a with
-                | Expr.Pack e -> go0 e)
-             args)
-      ^ ")"
+      fn_name name ^ "(" ^ packed_args (fun e -> go0 e) args ^ ")"
   ;;
 
   let rec stmt : type a. indent:int -> scope -> a Stmt.stmt -> string =
@@ -1023,17 +1005,7 @@ module Wgsl = struct
     | Stmt.Return e -> p1 ^ "return " ^ expr scope e ^ ";\n"
     | Stmt.Return_unit -> p1 ^ "return;\n"
     | Stmt.Fn_apply (name, args) ->
-      p1
-      ^ fn_name name
-      ^ "("
-      ^ String.concat
-          ", "
-          (List.map
-             (fun a ->
-                match a with
-                | Expr.Pack e -> expr scope e)
-             args)
-      ^ ");\n"
+      p1 ^ fn_name name ^ "(" ^ packed_args (fun e -> expr scope e) args ^ ");\n"
     | Stmt.Fn_def _ -> invalid_arg "transpile: function definitions must be top-level"
   ;;
 

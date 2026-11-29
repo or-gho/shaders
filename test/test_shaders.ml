@@ -139,6 +139,36 @@ let validate_wgsl_program ~label prog =
       | Some err -> failwith (label ^ " fragment WGSL: " ^ err)))
 ;;
 
+let backend_name = function
+  | GLSL -> "GLSL"
+  | GLSL_ES -> "GLSL ES"
+  | WGSL -> "WGSL"
+;;
+
+(* Dispatch to the validator matching the backend the program was
+   compiled with. *)
+let validate_backend ~label backend prog =
+  match backend with
+  | GLSL -> validate_glsl_program ~label prog
+  | GLSL_ES -> validate_glsl_es_program ~label prog
+  | WGSL -> validate_wgsl_program ~label prog
+;;
+
+(* Compile [vs]/[fs] once per backend in [backends], run the matching
+   external-validator oracle on each program, and return the
+   (backend, program) pairs so tests can also inspect generated
+   sources and reflection metadata. *)
+let compile_validated ~label ~backends vs fs =
+  List.map
+    (fun backend ->
+       let prog = compile_ok ~label:(label ^ " " ^ backend_name backend) ~backend vs fs in
+       validate_backend ~label:(label ^ " " ^ backend_name backend) backend prog;
+       backend, prog)
+    backends
+;;
+
+let prog_of compiled backend = List.assoc backend compiled
+
 (* ------------------------------------------------------------------ *)
 (* Shaders under test                                                  *)
 (* ------------------------------------------------------------------ *)
@@ -721,7 +751,7 @@ let test_matrix_attribute_reflection_location () =
     "GLSL input location follows matrix columns"
     true
     (contains_sub program.vertex "layout(location = 4) in vec3 position;");
-  validate_glsl_es_program ~label:"matrix attribute locations" program;
+  validate_backend ~label:"matrix attribute locations" GLSL_ES program;
   let wgsl = compile_ok ~label:"matrix attribute WGSL" ~backend:WGSL vs fs in
   Alcotest.(check bool)
     "WGSL attribute location follows matrix columns"
@@ -734,20 +764,15 @@ let test_matrix_attribute_reflection_location () =
      above and naga-validated on the vec-only shaders elsewhere. *)
 
 let test_ppx_sampler_texture () =
-  let glsl =
-    compile_ok
-      ~label:"PPX sampler GLSL"
-      ~backend:GLSL_ES
+  let c =
+    compile_validated
+      ~label:"PPX sampler"
+      ~backends:[ GLSL_ES; WGSL ]
       ppx_textured_vertex
       ppx_textured_fragment
   in
-  let wgsl =
-    compile_ok
-      ~label:"PPX sampler WGSL"
-      ~backend:WGSL
-      ppx_textured_vertex
-      ppx_textured_fragment
-  in
+  let glsl = prog_of c GLSL_ES
+  and wgsl = prog_of c WGSL in
   Alcotest.(check bool)
     "GLSL texture sampling emitted"
     true
@@ -785,26 +810,18 @@ let test_ppx_sampler_texture () =
           && b.resource_group = 1
           && b.resource_binding = 0
           && b.resource_sampler_binding = Some 1)
-       wgsl.bindings);
-  validate_glsl_es_program ~label:"PPX sampler GLSL" glsl;
-  validate_wgsl_program ~label:"PPX sampler WGSL" wgsl
+       wgsl.bindings)
 ;;
 
 let test_ppx_extended_syntax () =
-  let program =
-    compile_ok
+  let c =
+    compile_validated
       ~label:"extended PPX syntax"
-      ~backend:GLSL_ES
+      ~backends:[ GLSL_ES; WGSL ]
       ppx_extended_vertex
       ppx_extended_fragment
   in
-  let wgsl =
-    compile_ok
-      ~label:"extended PPX WGSL"
-      ~backend:WGSL
-      ppx_extended_vertex
-      ppx_extended_fragment
-  in
+  let program = prog_of c GLSL_ES in
   let rg =
     compile_ok ~label:"PPX rg swizzle" ~backend:GLSL_ES trivial_vertex ppx_rg_fragment
   in
@@ -825,72 +842,48 @@ let test_ppx_extended_syntax () =
     "discard in conditional WGSL"
     true
     (contains_sub discard.fragment "discard");
-  validate_glsl_es_program ~label:"extended PPX syntax" program;
-  validate_wgsl_program ~label:"extended PPX syntax" wgsl;
-  validate_glsl_es_program ~label:"PPX rg swizzle" rg;
-  validate_wgsl_program ~label:"PPX discard" discard
+  validate_backend ~label:"PPX rg swizzle" GLSL_ES rg;
+  validate_backend ~label:"PPX discard" WGSL discard
 ;;
 
 (* PPX loops: canonical/general for, while, break/continue, compound
    assigns, ++/-- — validated end-to-end by naga and glslangValidator. *)
 let test_ppx_loops () =
-  let glsl =
-    compile_ok ~label:"ppx loops GLSL" ~backend:GLSL trivial_vertex ppx_loops_fragment
-  in
-  let glsl_es =
-    compile_ok
-      ~label:"ppx loops GLSL ES"
-      ~backend:GLSL_ES
+  let c =
+    compile_validated
+      ~label:"ppx loops"
+      ~backends:[ GLSL; GLSL_ES; WGSL ]
       trivial_vertex
       ppx_loops_fragment
   in
-  let wgsl =
-    compile_ok ~label:"ppx loops WGSL" ~backend:WGSL trivial_vertex ppx_loops_fragment
-  in
+  let glsl = prog_of c GLSL
+  and wgsl = prog_of c WGSL in
   Alcotest.(check bool) "canonical for emitted" true (contains_sub glsl.fragment "for (");
   Alcotest.(check bool) "while emitted" true (contains_sub wgsl.fragment "while");
   Alcotest.(check bool) "break emitted" true (contains_sub wgsl.fragment "break");
-  Alcotest.(check bool) "continue emitted" true (contains_sub wgsl.fragment "continue");
-  validate_glsl_program ~label:"ppx loops GLSL" glsl;
-  validate_glsl_es_program ~label:"ppx loops GLSL ES" glsl_es;
-  validate_wgsl_program ~label:"ppx loops WGSL" wgsl
+  Alcotest.(check bool) "continue emitted" true (contains_sub wgsl.fragment "continue")
 ;;
 
 (* PPX swizzle writes: v.<mask> = e, v.<mask> op= e, and v.x++ lower to
    temp-snapshot + whole-vector rebuilds (WGSL has no swizzle assignment).
    Validated end-to-end by naga and glslangValidator. *)
 let test_ppx_swizzle_writes () =
-  let glsl =
-    compile_ok
-      ~label:"ppx swizzle GLSL"
-      ~backend:GLSL
+  let c =
+    compile_validated
+      ~label:"ppx swizzle"
+      ~backends:[ GLSL; GLSL_ES; WGSL ]
       ppx_swizzle_vertex
       ppx_swizzle_fragment
   in
-  let glsl_es =
-    compile_ok
-      ~label:"ppx swizzle GLSL ES"
-      ~backend:GLSL_ES
-      ppx_swizzle_vertex
-      ppx_swizzle_fragment
-  in
-  let wgsl =
-    compile_ok
-      ~label:"ppx swizzle WGSL"
-      ~backend:WGSL
-      ppx_swizzle_vertex
-      ppx_swizzle_fragment
-  in
+  let glsl = prog_of c GLSL
+  and wgsl = prog_of c WGSL in
   Alcotest.(check bool)
     "no native swizzle assignment emitted"
     true
     ((not (contains_sub wgsl.fragment ".yx ="))
      && (not (contains_sub wgsl.fragment ".xz ="))
      && (not (contains_sub glsl.fragment ".yx ="))
-     && not (contains_sub glsl.fragment ".xz ="));
-  validate_glsl_program ~label:"ppx swizzle GLSL" glsl;
-  validate_glsl_es_program ~label:"ppx swizzle GLSL ES" glsl_es;
-  validate_wgsl_program ~label:"ppx swizzle WGSL" wgsl
+     && not (contains_sub glsl.fragment ".xz ="))
 ;;
 
 (* Fixed-size local arrays: PPX [T name[N] = T[N](...)] / [w[i]] /
@@ -898,21 +891,22 @@ let test_ppx_swizzle_writes () =
    Ty.array/E.array/E.index/S.assign_index surface, validated by naga
    and glslangValidator on all three backends. *)
 let test_local_arrays () =
-  let glsl =
-    compile_ok ~label:"arrays GLSL" ~backend:GLSL trivial_vertex ppx_arrays_fragment
+  let c =
+    compile_validated
+      ~label:"arrays"
+      ~backends:[ GLSL; GLSL_ES; WGSL ]
+      trivial_vertex
+      ppx_arrays_fragment
   in
-  let glsl_es =
-    compile_ok ~label:"arrays GLSL ES" ~backend:GLSL_ES trivial_vertex ppx_arrays_fragment
+  let _ =
+    compile_validated
+      ~label:"arrays eDSL"
+      ~backends:[ GLSL; WGSL ]
+      trivial_vertex
+      edsl_arrays_fragment
   in
-  let wgsl =
-    compile_ok ~label:"arrays WGSL" ~backend:WGSL trivial_vertex ppx_arrays_fragment
-  in
-  let edsl_glsl =
-    compile_ok ~label:"arrays eDSL GLSL" ~backend:GLSL trivial_vertex edsl_arrays_fragment
-  in
-  let edsl_wgsl =
-    compile_ok ~label:"arrays eDSL WGSL" ~backend:WGSL trivial_vertex edsl_arrays_fragment
-  in
+  let glsl = prog_of c GLSL
+  and wgsl = prog_of c WGSL in
   Alcotest.(check bool)
     "GLSL emits C-style array decls"
     true
@@ -920,38 +914,21 @@ let test_local_arrays () =
   Alcotest.(check bool)
     "WGSL emits array<T, N> types"
     true
-    (contains_sub wgsl.fragment "array<f32, 4>");
-  validate_glsl_program ~label:"arrays GLSL" glsl;
-  validate_glsl_es_program ~label:"arrays GLSL ES" glsl_es;
-  validate_wgsl_program ~label:"arrays WGSL" wgsl;
-  validate_glsl_program ~label:"arrays eDSL GLSL" edsl_glsl;
-  validate_wgsl_program ~label:"arrays eDSL WGSL" edsl_wgsl
+    (contains_sub wgsl.fragment "array<f32, 4>")
 ;;
 
 (* PPX ergonomics: local let bindings, unary minus, vec*vec / vec/vec,
    and the full comparison/logical operator set. *)
 let test_ppx_ergonomics () =
-  let glsl =
-    compile_ok
-      ~label:"ppx ergonomics GLSL"
-      ~backend:GLSL
+  let c =
+    compile_validated
+      ~label:"ppx ergonomics"
+      ~backends:[ GLSL; GLSL_ES; WGSL ]
       ppx_locals_vertex
       ppx_locals_fragment
   in
-  let glsl_es =
-    compile_ok
-      ~label:"ppx ergonomics GLSL ES"
-      ~backend:GLSL_ES
-      ppx_locals_vertex
-      ppx_locals_fragment
-  in
-  let wgsl =
-    compile_ok
-      ~label:"ppx ergonomics WGSL"
-      ~backend:WGSL
-      ppx_locals_vertex
-      ppx_locals_fragment
-  in
+  let glsl = prog_of c GLSL
+  and wgsl = prog_of c WGSL in
   Alcotest.(check bool)
     "GLSL emits local declarations"
     true
@@ -987,21 +964,21 @@ let test_ppx_ergonomics () =
     true
     (contains_sub wgsl.fragment "<="
      && contains_sub wgsl.fragment "&&"
-     && contains_sub wgsl.fragment "||");
-  validate_glsl_program ~label:"ppx ergonomics GLSL" glsl;
-  validate_glsl_es_program ~label:"ppx ergonomics GLSL ES" glsl_es;
-  validate_wgsl_program ~label:"ppx ergonomics WGSL" wgsl
+     && contains_sub wgsl.fragment "||")
 ;;
 
 (* PPX ergonomics batch 2: helper functions, splat constructors, and
    vec/scalar + scalar/vec division. *)
 let test_ppx_fns () =
-  let glsl =
-    compile_ok ~label:"ppx fns GLSL" ~backend:GLSL ppx_fns_vertex ppx_fns_fragment
+  let c =
+    compile_validated
+      ~label:"ppx fns"
+      ~backends:[ GLSL; GLSL_ES; WGSL ]
+      ppx_fns_vertex
+      ppx_fns_fragment
   in
-  let wgsl =
-    compile_ok ~label:"ppx fns WGSL" ~backend:WGSL ppx_fns_vertex ppx_fns_fragment
-  in
+  let glsl = prog_of c GLSL
+  and wgsl = prog_of c WGSL in
   Alcotest.(check bool)
     "GLSL emits helper prototypes before main"
     true
@@ -1021,11 +998,6 @@ let test_ppx_fns () =
     "WGSL emits void helper call"
     true
     (contains_sub wgsl.fragment "_fn_clip(");
-  validate_glsl_program ~label:"ppx fns GLSL" glsl;
-  validate_glsl_es_program
-    ~label:"ppx fns GLSL ES"
-    (compile_ok ~label:"ppx fns GLSL ES" ~backend:GLSL_ES ppx_fns_vertex ppx_fns_fragment);
-  validate_wgsl_program ~label:"ppx fns WGSL" wgsl;
   let builder =
     compile_ok ~label:"builder fns" ~backend:WGSL trivial_vertex builder_fns_fragment
   in
@@ -1056,12 +1028,14 @@ let test_naga_wgsl () =
 
 (* 6. glslangValidator validates the generated GLSL *)
 let test_glslang_glsl () =
-  let glsl = compile_ok ~label:"GLSL glslang" ~backend:GLSL ppx_vertex ppx_fragment in
-  let glsl_es =
-    compile_ok ~label:"GLSL ES glslang" ~backend:GLSL_ES ppx_vertex ppx_fragment
+  let c =
+    compile_validated
+      ~label:"GLSL glslang"
+      ~backends:[ GLSL; GLSL_ES ]
+      ppx_vertex
+      ppx_fragment
   in
-  validate_glsl_program ~label:"ppx GLSL" glsl;
-  validate_glsl_es_program ~label:"ppx GLSL ES" glsl_es;
+  let glsl_es = prog_of c GLSL_ES in
   Alcotest.(check bool)
     "GLSL ES vertex has ES 300 header"
     true
@@ -1074,18 +1048,15 @@ let test_glslang_glsl () =
 
 (* 7. Kitchen-sink shader passes every available external validator *)
 let test_kitchen_sink_external () =
-  let glsl =
-    compile_ok ~label:"kitchen GLSL" ~backend:GLSL kitchen_vertex kitchen_fragment
+  let c =
+    compile_validated
+      ~label:"kitchen"
+      ~backends:[ GLSL; GLSL_ES; WGSL ]
+      kitchen_vertex
+      kitchen_fragment
   in
-  let glsl_es =
-    compile_ok ~label:"kitchen GLSL ES" ~backend:GLSL_ES kitchen_vertex kitchen_fragment
-  in
-  let wgsl =
-    compile_ok ~label:"kitchen WGSL" ~backend:WGSL kitchen_vertex kitchen_fragment
-  in
-  validate_glsl_program ~label:"kitchen GLSL" glsl;
-  validate_glsl_es_program ~label:"kitchen GLSL ES" glsl_es;
-  validate_wgsl_program ~label:"kitchen WGSL" wgsl;
+  let glsl = prog_of c GLSL
+  and wgsl = prog_of c WGSL in
   Alcotest.(check bool) "GLSL vertex non-empty" true (glsl.vertex <> "");
   Alcotest.(check bool) "GLSL fragment non-empty" true (glsl.fragment <> "");
   Alcotest.(check bool) "WGSL vertex non-empty" true (wgsl.vertex <> "");
@@ -1095,22 +1066,14 @@ let test_kitchen_sink_external () =
 (* 7b. Paired Vertex.Build / Fragment.Build shaders pass every external
    validator; shared varying handles keep the interface linked. *)
 let test_build_pair_external () =
-  let glsl =
-    compile_ok
-      ~label:"build pair GLSL"
-      ~backend:GLSL
+  let c =
+    compile_validated
+      ~label:"build pair"
+      ~backends:[ GLSL; WGSL ]
       build_pair_vertex
       build_pair_fragment
   in
-  let wgsl =
-    compile_ok
-      ~label:"build pair WGSL"
-      ~backend:WGSL
-      build_pair_vertex
-      build_pair_fragment
-  in
-  validate_glsl_program ~label:"build pair GLSL" glsl;
-  validate_wgsl_program ~label:"build pair WGSL" wgsl;
+  let glsl = prog_of c GLSL in
   Alcotest.(check bool)
     "u_scale uniform reflected from both stages"
     true
@@ -1218,17 +1181,15 @@ let test_writable_local () =
        let+ v = E.float 1. in
        [ v <-- E.float 2.; out <-- E.vec4 !.v (E.float 0.) (E.float 0.) (E.float 1.) ])
   in
-  let glsl = compile_ok ~label:"writable local GLSL" ~backend:GLSL vs fs in
-  let glsl_es = compile_ok ~label:"writable local GLSL ES" ~backend:GLSL_ES vs fs in
-  let wgsl = compile_ok ~label:"writable local WGSL" ~backend:WGSL vs fs in
+  let c =
+    compile_validated ~label:"writable local" ~backends:[ GLSL; GLSL_ES; WGSL ] vs fs
+  in
+  let wgsl = prog_of c WGSL in
   Alcotest.(check bool) "WGSL local is mutable" true (contains_sub wgsl.fragment "var _l");
   Alcotest.(check bool)
     "WGSL local assignment is emitted"
     true
-    (contains_sub wgsl.fragment "_l");
-  validate_glsl_program ~label:"writable local GLSL" glsl;
-  validate_glsl_es_program ~label:"writable local GLSL ES" glsl_es;
-  validate_wgsl_program ~label:"writable local WGSL" wgsl
+    (contains_sub wgsl.fragment "_l")
 ;;
 
 (* S.Syntax operators must produce exactly the same IR as the explicit
@@ -1333,8 +1294,9 @@ let test_fragment_coordinates_and_derivatives () =
           ~else_:[]
       ]
   in
-  let glsl_es = compile_ok ~label:"fragment builtin GLSL ES" ~backend:GLSL_ES vs fs in
-  let wgsl = compile_ok ~label:"fragment builtin WGSL" ~backend:WGSL vs fs in
+  let c = compile_validated ~label:"fragment builtin" ~backends:[ GLSL_ES; WGSL ] vs fs in
+  let glsl_es = prog_of c GLSL_ES
+  and wgsl = prog_of c WGSL in
   Alcotest.(check bool)
     "GLSL ES uses frag coord and derivatives"
     true
@@ -1348,9 +1310,7 @@ let test_fragment_coordinates_and_derivatives () =
     (contains_sub wgsl.fragment "input.position"
      && contains_sub wgsl.fragment "dpdx"
      && contains_sub wgsl.fragment "dpdy"
-     && contains_sub wgsl.fragment "fwidth");
-  validate_glsl_es_program ~label:"fragment builtin GLSL ES" glsl_es;
-  validate_wgsl_program ~label:"fragment builtin WGSL" wgsl
+     && contains_sub wgsl.fragment "fwidth")
 ;;
 
 (* 9. Multiple varying name mismatches are caught positionally *)
@@ -1418,11 +1378,15 @@ let mrt_fragment =
 ;;
 
 let test_mrt_outputs () =
-  let glsl = compile_ok ~label:"MRT GLSL" ~backend:GLSL trivial_vertex mrt_fragment in
-  let glsl_es =
-    compile_ok ~label:"MRT GLSL ES" ~backend:GLSL_ES trivial_vertex mrt_fragment
+  let c =
+    compile_validated
+      ~label:"MRT"
+      ~backends:[ GLSL; GLSL_ES; WGSL ]
+      trivial_vertex
+      mrt_fragment
   in
-  let wgsl = compile_ok ~label:"MRT WGSL" ~backend:WGSL trivial_vertex mrt_fragment in
+  let glsl = prog_of c GLSL
+  and wgsl = prog_of c WGSL in
   Alcotest.(check bool)
     "GLSL has two output locations"
     true
@@ -1432,10 +1396,7 @@ let test_mrt_outputs () =
     "WGSL has two output locations"
     true
     (contains_sub wgsl.fragment "@location(0) out_a: vec4<f32>"
-     && contains_sub wgsl.fragment "@location(1) out_b: vec3<f32>");
-  validate_glsl_program ~label:"MRT GLSL" glsl;
-  validate_glsl_es_program ~label:"MRT GLSL ES" glsl_es;
-  validate_wgsl_program ~label:"MRT WGSL" wgsl
+     && contains_sub wgsl.fragment "@location(1) out_b: vec3<f32>")
 ;;
 
 (* ------------------------------------------------------------------ *)
@@ -2114,8 +2075,8 @@ let fuzz_property seed =
       then (
         (* deterministic subset: external validation *)
         try
-          validate_glsl_program ~label:"fuzz GLSL" g;
-          validate_wgsl_program ~label:"fuzz WGSL" w;
+          validate_backend ~label:"fuzz" GLSL g;
+          validate_backend ~label:"fuzz" WGSL w;
           true
         with
         | Failure msg ->

@@ -534,6 +534,61 @@ let make_uniform_bind_group device pipeline frame ~is_vertex texture_view sample
     Some (buffer, bind_group))
 ;;
 
+(* Defense-in-depth airlock on the [Layout] contract in
+   [Shaders_of_ocaml.Compile]: within each (stage, group) the binding
+   indices that become bind-group entries must be unique.  Every data
+   uniform records the shared [Uniforms] buffer binding, so that index
+   is counted once; sampler uniforms contribute their texture and
+   sampler bindings. *)
+let check_bindings_layout bindings =
+  let groups : (shader_stage * int, resource_binding list) Hashtbl.t = Hashtbl.create 8 in
+  List.iter
+    (fun b ->
+       let key = b.resource_stage, b.resource_group in
+       let l =
+         match Hashtbl.find_opt groups key with
+         | Some l -> l
+         | None -> []
+       in
+       Hashtbl.replace groups key (b :: l))
+    bindings;
+  Hashtbl.iter
+    (fun (stage, group) bs ->
+       let ubo = List.filter (fun b -> b.resource_sampler_binding = None) bs in
+       let samplers = List.filter (fun b -> b.resource_sampler_binding <> None) bs in
+       (match ubo with
+        | [] -> ()
+        | u0 :: _ ->
+          List.iter
+            (fun b ->
+               if b.resource_binding <> u0.resource_binding
+               then
+                 failwith
+                   ("WebGPU: inconsistent Uniforms binding for uniform " ^ b.resource_name))
+            ubo);
+       let indices =
+         (match ubo with
+          | [] -> []
+          | u :: _ -> [ u.resource_binding ])
+         @ List.concat_map
+             (fun b ->
+                match b.resource_sampler_binding with
+                | Some s -> [ b.resource_binding; s ]
+                | None -> [])
+             samplers
+       in
+       if List.length (List.sort_uniq compare indices) <> List.length indices
+       then
+         failwith
+           (Printf.sprintf
+              "WebGPU: duplicate @binding index in %s group %d"
+              (match stage with
+               | Vertex_stage -> "vertex"
+               | Fragment_stage -> "fragment")
+              group))
+    groups
+;;
+
 type render_target =
   { view : texture_view
   ; texture : gpu_texture option
@@ -571,6 +626,7 @@ let render_target device (frame : frame) canvas =
 ;;
 
 let render_frame_internal (frame : frame) canvas =
+  check_bindings_layout frame.bindings;
   let* device = get_device () in
   let target = render_target device frame canvas in
   let* pipeline = create_pipeline device frame ~target_format:target.format in
