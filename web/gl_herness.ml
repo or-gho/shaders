@@ -9,6 +9,7 @@ type gl_program
 type gl_buffer
 type gl_vao
 type gl_uniform_location
+type gl_texture
 type webgl_active_info
 
 type reflected_attribute =
@@ -94,6 +95,14 @@ external active_info_name : webgl_active_info -> string = "name" [@@mel.get]
 
 external uniform_1f : gl -> gl_uniform_location -> float -> unit = "uniform1f"
 [@@mel.send]
+external uniform_1i : gl -> gl_uniform_location -> int -> unit = "uniform1i" [@@mel.send]
+external create_texture : gl -> gl_texture Js.nullable = "createTexture" [@@mel.send]
+external active_texture : gl -> int -> unit = "activeTexture" [@@mel.send]
+external bind_texture : gl -> int -> gl_texture -> unit = "bindTexture" [@@mel.send]
+external tex_parameter_i : gl -> int -> int -> int -> unit = "texParameteri" [@@mel.send]
+external tex_image_2d :
+  gl -> int -> int -> int -> int -> int -> int -> int -> int -> Js.Typed_array.Uint8Array.t -> unit
+  = "texImage2D" [@@mel.send]
 
 external uniform_matrix_4fv
   :  gl
@@ -170,6 +179,14 @@ let static_draw = 0x88E4
 let float_type = 0x1406
 let active_attributes = 0x8B89
 let active_uniforms = 0x8B86
+let texture_2d = 0x0DE1
+let texture0 = 0x84C0
+let texture_min_filter = 0x2801
+let texture_mag_filter = 0x2800
+let texture_wrap_s = 0x2802
+let texture_wrap_t = 0x2803
+let linear = 0x2601
+let clamp_to_edge = 0x812F
 
 let gl_type_of_shader_type = function
   | Float -> 0x1406

@@ -79,20 +79,28 @@ try {
     return pixel
   }
 
-  const modes = ['cube', 'lighting', 'procedural']
+  const modes = ['cube', 'lighting', 'procedural', 'textured']
   for (const mode of modes) {
     await page.selectOption('#scene', mode)
     const first = await pixelAt(0.2)
     const second = await pixelAt(1.7)
-    assert.notDeepEqual(second, first, `${mode} center pixel did not change with angle`)
+    if (mode !== 'textured') {
+      assert.notDeepEqual(second, first, `${mode} center pixel did not change with angle`)
+    }
 
     const webgpuFirst = await webgpuPixelAt(mode, 0.2)
     const webgpuSecond = await webgpuPixelAt(mode, 1.7)
-    assert.notDeepEqual(
-      webgpuSecond,
-      webgpuFirst,
-      `${mode} WebGPU center pixel did not change with angle`,
-    )
+    if (mode === 'textured') {
+      assert.notDeepEqual(webgpuFirst, [13, 13, 20, 255], 'WebGPU checkerboard did not cover center pixel')
+      assert.notDeepEqual(first, [13, 13, 20, 255], 'WebGL checkerboard did not cover center pixel')
+    }
+    if (mode !== 'textured') {
+      assert.notDeepEqual(
+        webgpuSecond,
+        webgpuFirst,
+        `${mode} WebGPU center pixel did not change with angle`,
+      )
+    }
   }
 
   assert.deepEqual(errors, [], `browser console/runtime errors:\n${errors.join('\n')}`)

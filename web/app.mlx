@@ -15,6 +15,7 @@ let make () =
   let cube_label = React.string "Color cube" in
   let lighting_label = React.string "Blinn-Phong lighting" in
   let procedural_label = React.string "Derivative grid" in
+  let textured_label = React.string "Textured checkerboard" in
 
   let render_frame angle =
     match Js.Nullable.toOption canvas_ref.current with
@@ -71,6 +72,7 @@ let make () =
           <option value="cube">cube_label</option>
           <option value="lighting">lighting_label</option>
           <option value="procedural">procedural_label</option>
+          <option value="textured">textured_label</option>
         </select>
       </label>
       <label>

@@ -21,6 +21,8 @@ type render_pass_encoder
 type command_buffer
 type queue
 type gpu_error
+type gpu_sampler
+type bind_group_entry
 
 let buffer_usage_map_read = 0x0001
 let buffer_usage_copy_src = 0x0004
@@ -28,6 +30,8 @@ let buffer_usage_copy_dst = 0x0008
 let buffer_usage_vertex = 0x0020
 let buffer_usage_uniform = 0x0040
 let texture_usage_copy_src = 0x01
+let texture_usage_copy_dst = 0x02
+let texture_usage_binding = 0x04
 let texture_usage_render_attachment = 0x10
 let map_mode_read = 0x0001
 
@@ -52,9 +56,13 @@ external create_buffer : device -> 'a -> gpu_buffer = "createBuffer" [@@mel.send
 external get_queue : device -> queue = "queue" [@@mel.get]
 external write_buffer : queue -> gpu_buffer -> int -> 'a -> unit = "writeBuffer" [@@mel.send]
 external create_texture : device -> 'a -> gpu_texture = "createTexture" [@@mel.send]
+external create_sampler : device -> 'a -> gpu_sampler = "createSampler" [@@mel.send]
+external make_bind_group_entry : binding:int -> resource:'a -> bind_group_entry = "" [@@mel.obj]
+external write_texture : queue -> 'a -> Js.Typed_array.Uint8Array.t -> 'b -> 'c -> unit = "writeTexture" [@@mel.send]
 external create_view : gpu_texture -> unit -> texture_view = "createView" [@@mel.send]
 external create_bind_group : device -> 'a -> bind_group = "createBindGroup" [@@mel.send]
 external get_bind_group_layout : render_pipeline -> int -> bind_group_layout = "getBindGroupLayout" [@@mel.send]
+external create_texture_view : gpu_texture -> unit -> texture_view = "createView" [@@mel.send]
 external create_command_encoder : device -> unit -> command_encoder = "createCommandEncoder" [@@mel.send]
 external begin_render_pass : command_encoder -> 'a -> render_pass_encoder = "beginRenderPass" [@@mel.send]
 external set_pipeline : render_pass_encoder -> render_pipeline -> unit = "setPipeline" [@@mel.send]
@@ -141,13 +149,20 @@ let create_pipeline device (frame : frame) =
     let attributes =
       List.map
         (fun attr ->
-          match attr.attribute_type with
-          | Vec3 ->
-            [%mel.obj { shaderLocation = attr.location; offset = attr.location * 12; format = "float32x3" }]
-          | _ -> failwith (Printf.sprintf "WebGPU scene attribute %d must be vec3" attr.location))
+          let format =
+            match attr.attribute_type with
+            | Vec2 -> "float32x2"
+            | Vec3 -> "float32x3"
+            | _ -> failwith (Printf.sprintf "WebGPU attribute %d must be vec2 or vec3" attr.location)
+          in
+          let offset = List.fold_left (fun n prior ->
+            n + (match prior.attribute_type with Vec2 -> 8 | Vec3 -> 12 | _ -> failwith "Unsupported WebGPU attribute type"))
+              0 (List.filter (fun prior -> prior.location < attr.location) attrs) in
+          [%mel.obj { shaderLocation = attr.location; offset; format }])
         attrs
     in
-    let buffer_layout = [%mel.obj { arrayStride = 36; stepMode = "vertex"; attributes }] in
+    let array_stride = List.fold_left (fun n attr -> n + (match attr.attribute_type with Vec2 -> 8 | Vec3 -> 12 | _ -> failwith "Unsupported WebGPU attribute type")) 0 attrs in
+    let buffer_layout = [%mel.obj { arrayStride = array_stride; stepMode = "vertex"; attributes }] in
     let vertex = vertex_state ~module_:vertex_module ~entryPoint:"main" ~buffers:[|buffer_layout|] in
     let color_target = [%mel.obj { format = "rgba8unorm" }] in
     let fragment = fragment_state ~module_:fragment_module ~entryPoint:"main" ~targets:[|color_target|] in
@@ -176,7 +191,8 @@ let unsupported_uniform name =
 let uniform_bytes (frame : frame) ~is_vertex =
   let stage = if is_vertex then Vertex_stage else Fragment_stage in
   let uniforms = List.filter (fun u -> List.mem stage u.stages) frame.uniforms in
-  List.iter (fun u -> match u.uniform_type with Float | Mat4 -> () | other -> unsupported_uniform other) uniforms;
+  List.iter (fun u -> match u.uniform_type with Float | Mat4 | Sampler2d -> () | other -> unsupported_uniform other) uniforms;
+  let uniforms = List.filter (fun u -> u.uniform_type <> Sampler2d) uniforms in
   match uniforms with
   | [] -> None
   | _ ->
@@ -212,18 +228,39 @@ let uniform_bytes (frame : frame) ~is_vertex =
       writes;
     Some (Js.Typed_array.Uint8Array.fromBuffer array_buffer ())
 
-let make_uniform_bind_group device pipeline frame ~is_vertex =
-  match uniform_bytes frame ~is_vertex with
-  | None -> None
-  | Some bytes ->
-    let size = Js.Typed_array.Uint8Array.byteLength bytes in
-    let buffer = create_buffer device [%mel.obj { size; usage = buffer_usage_uniform lor buffer_usage_copy_dst }] in
-    write_buffer (get_queue device) buffer 0 bytes;
-    let group_index = if is_vertex then 0 else 1 in
+let make_uniform_bind_group device pipeline frame ~is_vertex texture_view sampler : (gpu_buffer option * bind_group) option =
+  let group_index = if is_vertex then 0 else 1 in
+  let stage = if is_vertex then Vertex_stage else Fragment_stage in
+  let uniforms = List.filter (fun u -> List.mem stage u.stages) frame.uniforms in
+  let data_uniforms = List.filter (fun u -> match u.uniform_type with Sampler2d -> false | _ -> true) uniforms in
+  List.iter (fun u -> match u.uniform_type with
+    | Float | Mat4 | Sampler2d -> ()
+    | _ -> failwith ("Unsupported WebGPU uniform type for " ^ u.uniform_name)) data_uniforms;
+  let packed = uniform_bytes frame ~is_vertex in
+  let entries : bind_group_entry list ref = ref [] in
+  let buffers = ref [] in
+  (match packed with
+   | None -> ()
+   | Some bytes ->
+     let size = Js.Typed_array.Uint8Array.byteLength bytes in
+     let buffer = create_buffer device [%mel.obj { size; usage = buffer_usage_uniform lor buffer_usage_copy_dst }] in
+     write_buffer (get_queue device) buffer 0 bytes;
+     buffers := [buffer];
+     entries := make_bind_group_entry ~binding:0 ~resource:[%mel.obj { buffer }] :: !entries);
+  let samplers = List.filter (fun u -> u.uniform_type = Sampler2d) uniforms in
+  let base_binding = if packed = None then 0 else 1 in
+  List.iteri
+    (fun index _ ->
+      let texture_binding = base_binding + (index * 2) in
+      let sampler_binding = texture_binding + 1 in
+      entries := make_bind_group_entry ~binding:texture_binding ~resource:texture_view :: !entries;
+      entries := make_bind_group_entry ~binding:sampler_binding ~resource:sampler :: !entries)
+    samplers;
+  if !entries = [] then None
+  else
     let layout = get_bind_group_layout pipeline group_index in
-    let resource = [%mel.obj { buffer }] in
-    let entry = [%mel.obj { binding = 0; resource }] in
-    let bind_group = create_bind_group device [%mel.obj { layout; entries = [|entry|] }] in
+    let bind_group = create_bind_group device [%mel.obj { layout; entries = Array.of_list (List.rev !entries) }] in
+    let buffer = match !buffers with b :: _ -> Some b | [] -> None in
     Some (buffer, bind_group)
 
 let render_frame (frame : frame) =
@@ -232,8 +269,26 @@ let render_frame (frame : frame) =
   let vertex_size = Js.Typed_array.Float32Array.byteLength frame.vertex_data in
   let vertex_buffer = create_buffer device [%mel.obj { size = vertex_size; usage = buffer_usage_vertex lor buffer_usage_copy_dst }] in
   write_buffer (get_queue device) vertex_buffer 0 frame.vertex_data;
-  let vertex_uniforms = make_uniform_bind_group device pipeline frame ~is_vertex:true in
-  let fragment_uniforms = make_uniform_bind_group device pipeline frame ~is_vertex:false in
+  let sampled_texture = create_texture device [%mel.obj { size = [|8; 8; 1|]; format = "rgba8unorm"; usage = texture_usage_binding lor texture_usage_copy_dst }] in
+  let checker = Js.Typed_array.Uint8Array.fromLength (8 * 8 * 4) in
+  for y = 0 to 7 do
+    for x = 0 to 7 do
+      let i = (y * 8 + x) * 4 in
+      let light = ((x / 2) + (y / 2)) mod 2 = 0 in
+      Js.Typed_array.Uint8Array.unsafe_set checker i (if light then 240 else 30);
+      Js.Typed_array.Uint8Array.unsafe_set checker (i + 1) (if light then 190 else 70);
+      Js.Typed_array.Uint8Array.unsafe_set checker (i + 2) (if light then 60 else 220);
+      Js.Typed_array.Uint8Array.unsafe_set checker (i + 3) 255
+    done
+  done;
+  let texture_dst = [%mel.obj { texture = sampled_texture }] in
+  let texture_layout = [%mel.obj { offset = 0; bytesPerRow = 8 * 4; rowsPerImage = 8 }] in
+  let texture_size = [%mel.obj { width = 8; height = 8; depthOrArrayLayers = 1 }] in
+  write_texture (get_queue device) texture_dst checker texture_layout texture_size;
+  let sampled_view = create_texture_view sampled_texture () in
+  let sampler = create_sampler device [%mel.obj { magFilter = "nearest"; minFilter = "nearest" }] in
+  let vertex_uniforms = make_uniform_bind_group device pipeline frame ~is_vertex:true sampled_view sampler in
+  let fragment_uniforms = make_uniform_bind_group device pipeline frame ~is_vertex:false sampled_view sampler in
   let color_texture = create_texture device [%mel.obj { size = [|frame.width; frame.height|]; format = "rgba8unorm"; usage = texture_usage_render_attachment lor texture_usage_copy_src }] in
   let depth_texture = create_texture device [%mel.obj { size = [|frame.width; frame.height|]; format = "depth24plus"; usage = texture_usage_render_attachment }] in
   let bytes_per_row = align_to (frame.width * 4) 256 in
@@ -250,7 +305,9 @@ let render_frame (frame : frame) =
   set_vertex_buffer pass 0 vertex_buffer;
   (match vertex_uniforms with Some (_, group) -> set_bind_group pass 0 group | None -> ());
   (match fragment_uniforms with Some (_, group) -> set_bind_group pass 1 group | None -> ());
-  draw pass 36 ();
+  let stride_bytes = List.fold_left (fun n attr -> n + (match attr.attribute_type with Vec2 -> 8 | Vec3 -> 12 | _ -> failwith "Unsupported WebGPU attribute type")) 0 frame.attributes in
+  let vertex_count = vertex_size / stride_bytes in
+  draw pass vertex_count ();
   end_pass pass ();
   let texture_source = [%mel.obj { texture = color_texture }] in
   let buffer_destination = [%mel.obj { buffer = readback; bytesPerRow = bytes_per_row; rowsPerImage = frame.height }] in
@@ -263,9 +320,10 @@ let render_frame (frame : frame) =
   let rgba = Array.init 4 (fun i -> Js.Typed_array.Uint8Array.unsafe_get pixels (offset + i)) in
   unmap readback ();
   destroy_buffer vertex_buffer ();
-  Option.iter (fun (buffer, _) -> destroy_buffer buffer ()) vertex_uniforms;
-  Option.iter (fun (buffer, _) -> destroy_buffer buffer ()) fragment_uniforms;
+  Option.iter (fun (buffer, _) -> Option.iter (fun b -> destroy_buffer b ()) buffer) vertex_uniforms;
+  Option.iter (fun (buffer, _) -> Option.iter (fun b -> destroy_buffer b ()) buffer) fragment_uniforms;
   destroy_texture color_texture ();
   destroy_texture depth_texture ();
+  destroy_texture sampled_texture ();
   destroy_buffer readback ();
   Js.Promise.resolve (String.concat "," (Array.to_list (Array.map string_of_int rgba)))

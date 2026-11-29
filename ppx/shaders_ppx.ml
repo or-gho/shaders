@@ -26,6 +26,7 @@ type ty =
   | Mat2
   | Mat3
   | Mat4
+  | Sampler2d
 
 type expr =
   | EVar of Location.t * string
@@ -87,6 +88,7 @@ let ty_of_name loc = function
   | "mat2" -> Mat2
   | "mat3" -> Mat3
   | "mat4" -> Mat4
+  | "sampler2D" -> Sampler2d
   | s -> raise_err loc "shader: unknown type %S" s
 ;;
 
@@ -111,6 +113,7 @@ let types_path = function
   | Mat2 -> "Ty.mat2"
   | Mat3 -> "Ty.mat3"
   | Mat4 -> "Ty.mat4"
+  | Sampler2d -> "Ty.sampler2d"
 ;;
 
 (* ------------------------------------------------------------------ *)
@@ -619,13 +622,15 @@ let fn_for_call _loc name arg_tys =
   | "fwidth", [ Float ] -> Some "E.fwidth_f"
   | "float", [ Int ] -> Some "E.float_of_int"
   | "int", [ Float ] -> Some "E.int_of_float"
+  | "texture", [ Sampler2d; Vec2 ] -> Some "E.texture2d"
   | _ -> None
 ;;
 
 let result_ty_of_fn = function
   | "E.vec2" -> Vec2
   | "E.vec3" | "E.normalize3" | "E.cross3" | "E.reflect3" -> Vec3
-  | "E.vec4" | "E.vec4_of_vec3" | "E.mat4_mul_vec4" | "E.frag_coord" -> Vec4
+  | "E.vec4" | "E.vec4_of_vec3" | "E.mat4_mul_vec4" | "E.frag_coord"
+  | "E.texture2d" -> Vec4
   | "E.abs_f"
   | "E.floor_f"
   | "E.fract_f"

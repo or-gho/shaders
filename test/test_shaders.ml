@@ -210,6 +210,23 @@ let ppx_rg_fragment =
        void { uv = color.rg; } |}]
 ;;
 
+let ppx_textured_vertex =
+  [%shader.vertex
+    {| attribute position : vec3;
+       attribute texcoord : vec2;
+       uniform mvp : mat4;
+       varying uv : vec2;
+       void { uv = texcoord; gl_Position = mvp * vec4(position, 1.0); } |}]
+;;
+
+let ppx_textured_fragment =
+  [%shader.fragment
+    {| varying uv : vec2;
+       uniform tex : sampler2D;
+       output frag_color : vec4;
+       void { frag_color = texture(tex, uv); } |}]
+;;
+
 let ppx_discard_fragment =
   [%shader.fragment
     {| void {
@@ -415,6 +432,25 @@ let test_matrix_attribute_reflection_location () =
     true
     (contains_sub program.vertex "layout(location = 4) in vec3 position;");
   validate_glsl_es_program ~label:"matrix attribute locations" program
+;;
+
+let test_ppx_sampler_texture () =
+  let glsl =
+    compile_ok ~label:"PPX sampler GLSL" ~backend:GLSL_ES ppx_textured_vertex ppx_textured_fragment
+  in
+  let wgsl =
+    compile_ok ~label:"PPX sampler WGSL" ~backend:WGSL ppx_textured_vertex ppx_textured_fragment
+  in
+  Alcotest.(check bool) "GLSL texture sampling emitted" true
+    (contains_sub glsl.fragment "texture(tex, uv)");
+  Alcotest.(check bool) "WGSL texture sampled" true
+    (contains_sub wgsl.fragment "textureSample(tex, tex_sampler, input.uv)");
+  Alcotest.(check bool) "WGSL texture binding emitted" true
+    (contains_sub wgsl.fragment "var tex: texture_2d<f32>");
+  Alcotest.(check bool) "WGSL sampler binding emitted" true
+    (contains_sub wgsl.fragment "var tex_sampler: sampler");
+  validate_glsl_es_program ~label:"PPX sampler GLSL" glsl;
+  validate_wgsl_program ~label:"PPX sampler WGSL" wgsl
 ;;
 
 let test_ppx_extended_syntax () =
@@ -1380,6 +1416,7 @@ let () =
             "matrix attributes reserve reflection locations"
             `Slow
             test_matrix_attribute_reflection_location
+        ; Alcotest.test_case "sampler2D texture() in PPX" `Slow test_ppx_sampler_texture
         ; Alcotest.test_case
             "scalar-vector, swizzle, fragment output, discard"
             `Slow
