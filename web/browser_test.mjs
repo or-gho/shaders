@@ -4,26 +4,31 @@ import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright'
 
-const baseUrl = 'http://127.0.0.1:8000'
-const server = spawn(process.execPath, [
-  'node_modules/vite/bin/vite.js',
-  '--config',
-  'web/vite.config.mjs',
-  '--host',
-  '127.0.0.1',
-], {
-  stdio: ['ignore', 'pipe', 'pipe'],
-})
+// Set SHADER_STUDIO_URL to test an already-running server (e.g. `vite
+// preview` for the production bundle) instead of spawning the dev server.
+const externalUrl = process.env.SHADER_STUDIO_URL
+const baseUrl = externalUrl ?? 'http://127.0.0.1:8000'
+const server = externalUrl
+  ? null
+  : spawn(process.execPath, [
+      'node_modules/vite/bin/vite.js',
+      '--config',
+      'web/vite.config.mjs',
+      '--host',
+      '127.0.0.1',
+    ], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
 let serverOutput = ''
-server.stdout.setEncoding('utf8').on('data', (chunk) => { serverOutput += chunk })
-server.stderr.setEncoding('utf8').on('data', (chunk) => { serverOutput += chunk })
+server?.stdout.setEncoding('utf8').on('data', (chunk) => { serverOutput += chunk })
+server?.stderr.setEncoding('utf8').on('data', (chunk) => { serverOutput += chunk })
 
 let browser
 
 try {
   let ready = false
   for (let attempt = 0; attempt < 120; attempt += 1) {
-    if (server.exitCode !== null) throw new Error(`Vite exited early:\n${serverOutput}`)
+    if (server?.exitCode != null) throw new Error(`Vite exited early:\n${serverOutput}`)
     try {
       const response = await fetch(baseUrl)
       if (response.ok) {
@@ -174,7 +179,7 @@ try {
   console.log('Shader Studio controls and WebGL2/WebGPU scene rendering passed.')
 } finally {
   await browser?.close()
-  if (server.exitCode === null) {
+  if (server && server.exitCode === null) {
     const exited = once(server, 'exit')
     server.kill('SIGTERM')
     await exited
