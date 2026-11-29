@@ -150,6 +150,20 @@ To use the PPX in your own Dune project:
 
 ---
 
+## Known DSL / PPX Limitations
+
+Discovered while authoring the Fresnel multi-light scene (`web/scene.ml`):
+
+- **No helper functions:** Neither the PPX nor the builder eDSL exposes a `Fn`/function-definition mechanism, so shared sub-expressions (e.g. `normalize(N)`, half-vector `H`) must be inlined at each use site. (Tracked in the Phase 1 roadmap.)
+- **No local bindings in `[%shader.*]` bodies:** Statements are assignments to declared varyings/outputs only; the builder API's `S.let_` has no PPX surface. Complex shaders become large single expressions.
+- **No unary minus or negative literals:** `-0.5` does not parse; write `0.0 - 0.5` or negate vectors via `vec3(0.0, 0.0, 0.0) - v`.
+- **Limited comparisons:** Only `<` is supported in PPX expressions; `>`, `<=`, `>=`, `==`, `!=`, `&&`, `||`, and `!` are absent. Use `max`/`step`/`smoothstep`/`clamp` and `if (a < b)` instead.
+- **No component-wise vector multiply via `*`:** `vec * vec` is rejected by the PPX (the builder API's `E.mul_v3`/`E.mul_v4` are not surfaced). Scale by a scalar or restructure the math.
+- **Sampler types:** The PPX recognizes only `sampler2D`; `samplerCube`, `sampler3D`, and shadow samplers require the builder API.
+- **WGSL uniform packing:** `struct Uniforms` relies on natural WGSL member alignment (vec3 → 16-byte align/12-byte size, f32 → 4/4, mat4x4 → 16/64). Host code packing uniform buffers must replicate these offsets exactly — see `wgsl_member_layout` in `web/webgpu.ml`.
+
+---
+
 ## Roadmap
 
 ### Completed (`v0.1` Foundation)

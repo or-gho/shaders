@@ -79,7 +79,7 @@ try {
     return pixel
   }
 
-  const modes = ['cube', 'lighting', 'procedural', 'textured']
+  const modes = ['cube', 'lighting', 'procedural', 'fresnel', 'textured']
   for (const mode of modes) {
     await page.selectOption('#scene', mode)
     const first = await pixelAt(0.2)
@@ -118,6 +118,16 @@ try {
   assert.match(reflection, /Attributes/, 'attribute reflection table is missing')
   assert.match(reflection, /Uniforms/, 'uniform reflection table is missing')
   assert.match(reflection, /\bmvp\b/, 'uniform metadata did not update for the selected scene')
+
+  await page.selectOption('#scene', 'fresnel')
+  const fresnelReflection = await page.locator('.reflection').innerText()
+  assert.match(fresnelReflection, /u_rim_power/, 'Fresnel rim_power uniform missing from reflection')
+  assert.match(fresnelReflection, /u_camera_pos/, 'Fresnel camera_pos uniform missing from reflection')
+  const fresnelGl = await pixelAt(0.4)
+  const fresnelGlRotated = await pixelAt(1.9)
+  assert.notDeepEqual(fresnelGlRotated, fresnelGl, 'Fresnel center pixel did not change with angle')
+  const fresnelGpu = await webgpuPixelAt('fresnel', 0.4)
+  assert.notDeepEqual(fresnelGpu, [13, 13, 20, 255], 'WebGPU Fresnel did not cover the center pixel')
 
   await page.selectOption('#scene', 'cube')
   await page.selectOption('#backend', 'webgl')

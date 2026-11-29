@@ -15,7 +15,9 @@ type clipboard
 external set_window_property : 'a -> string -> 'b -> unit = "" [@@mel.set_index]
 external get_navigator : 'a -> navigator = "navigator" [@@mel.get]
 external get_clipboard : navigator -> clipboard Js.Nullable.t = "clipboard" [@@mel.get]
-external write_text : string -> (clipboard[@mel.this]) -> unit Js.Promise.t = "writeText" [@@mel.send]
+
+external write_text : string -> (clipboard[@mel.this]) -> unit Js.Promise.t = "writeText"
+[@@mel.send]
 
 type reflected_attribute =
   { source_attribute : attribute
@@ -32,7 +34,6 @@ type linked_program =
   ; attributes : reflected_attribute list
   ; uniforms : reflected_uniform list
   }
-
 
 external get_webgl2 : Element.t -> (_[@mel.as "webgl2"]) -> gl Js.nullable = "getContext"
 [@@mel.send]
@@ -100,14 +101,27 @@ external active_info_name : webgl_active_info -> string = "name" [@@mel.get]
 
 external uniform_1f : gl -> gl_uniform_location -> float -> unit = "uniform1f"
 [@@mel.send]
+
 external uniform_1i : gl -> gl_uniform_location -> int -> unit = "uniform1i" [@@mel.send]
 external create_texture : gl -> gl_texture Js.nullable = "createTexture" [@@mel.send]
 external active_texture : gl -> int -> unit = "activeTexture" [@@mel.send]
 external bind_texture : gl -> int -> gl_texture -> unit = "bindTexture" [@@mel.send]
 external tex_parameter_i : gl -> int -> int -> int -> unit = "texParameteri" [@@mel.send]
-external tex_image_2d :
-  gl -> int -> int -> int -> int -> int -> int -> int -> int -> Js.Typed_array.Uint8Array.t -> unit
-  = "texImage2D" [@@mel.send]
+
+external tex_image_2d
+  :  gl
+  -> int
+  -> int
+  -> int
+  -> int
+  -> int
+  -> int
+  -> int
+  -> int
+  -> Js.Typed_array.Uint8Array.t
+  -> unit
+  = "texImage2D"
+[@@mel.send]
 
 external uniform_matrix_4fv
   :  gl
@@ -116,6 +130,14 @@ external uniform_matrix_4fv
   -> Js.Typed_array.Float32Array.t
   -> unit
   = "uniformMatrix4fv"
+[@@mel.send]
+
+external uniform_3fv
+  :  gl
+  -> gl_uniform_location
+  -> Js.Typed_array.Float32Array.t
+  -> unit
+  = "uniform3fv"
 [@@mel.send]
 
 external clear_color : gl -> float -> float -> float -> float -> unit = "clearColor"
@@ -334,6 +356,7 @@ let read_center_pixel gl ~width ~height =
 
 let expose_render_frame render_frame =
   set_window_property window "__renderFrame" render_frame
+;;
 
 let copy_source text =
   match Js.Nullable.toOption (get_clipboard (get_navigator window)) with

@@ -61,6 +61,7 @@ let make () =
   let lighting_label = React.string "Blinn-Phong lighting" in
   let procedural_label = React.string "Derivative grid" in
   let textured_label = React.string "Textured checkerboard" in
+  let fresnel_label = React.string "Fresnel rim lighting" in
   let backend_label = React.string "Live backend" in
   let webgl_option = React.string "WebGL2 · GLSL_ES" in
   let webgpu_option = React.string "WebGPU · WGSL" in
@@ -368,6 +369,7 @@ let make () =
             <option value="lighting">lighting_label</option>
             <option value="procedural">procedural_label</option>
             <option value="textured">textured_label</option>
+            <option value="fresnel">fresnel_label</option>
           </select>
         </label>
         <label>backend_label

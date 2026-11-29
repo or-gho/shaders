@@ -30,11 +30,22 @@ api:
 pkg-api pkg:
     @dir="$(opam var lib)/{{pkg}}" && ls -1 "$dir"/*.mli && cat "$dir"/*.mli
 
-# Build Melange + MLX browser testbed
-web:
-    dune build @web
-
 # Clean build artifacts
 clean:
     dune clean
+
+# Build Melange + MLX Shader Studio web bundle
+web:
+    dune build @/home/m/ocaml-projects/shaders/web
+
+# Start Vite dev server for the Shader Studio UI (http://localhost:8000)
+web-dev:
+    dune build @/home/m/ocaml-projects/shaders/web && npm run web:dev
+
+# Build web bundle and run headless Chromium WebGL2 + WebGPU Playwright tests
+web-test:
+    npm run web:test
+
+# Run full verification across native tests, Melange build, and browser GPU tests
+verify-all: test web web-test
 
