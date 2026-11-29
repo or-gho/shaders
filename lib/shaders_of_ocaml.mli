@@ -166,6 +166,7 @@ module E : sig
   val sub_i : int_s expr -> int_s expr -> int_s expr
   val mul_i : int_s expr -> int_s expr -> int_s expr
   val div_i : int_s expr -> int_s expr -> int_s expr
+  val neg_i : int_s expr -> int_s expr
 
   (** {2 Comparison and logic} *)
 
@@ -173,8 +174,14 @@ module E : sig
   val le_f : float_s expr -> float_s expr -> bool_s expr
   val gt_f : float_s expr -> float_s expr -> bool_s expr
   val ge_f : float_s expr -> float_s expr -> bool_s expr
+  val eq_f : float_s expr -> float_s expr -> bool_s expr
+  val ne_f : float_s expr -> float_s expr -> bool_s expr
   val lt_i : int_s expr -> int_s expr -> bool_s expr
+  val le_i : int_s expr -> int_s expr -> bool_s expr
+  val gt_i : int_s expr -> int_s expr -> bool_s expr
+  val ge_i : int_s expr -> int_s expr -> bool_s expr
   val eq_i : int_s expr -> int_s expr -> bool_s expr
+  val ne_i : int_s expr -> int_s expr -> bool_s expr
   val and_ : bool_s expr -> bool_s expr -> bool_s expr
   val or_ : bool_s expr -> bool_s expr -> bool_s expr
   val not_ : bool_s expr -> bool_s expr
@@ -189,13 +196,23 @@ module E : sig
   (** {2 Vector arithmetic} *)
 
   val add_v2 : vec2 expr -> vec2 expr -> vec2 expr
+  val sub_v2 : vec2 expr -> vec2 expr -> vec2 expr
+  val mul_v2 : vec2 expr -> vec2 expr -> vec2 expr
+  val div_v2 : vec2 expr -> vec2 expr -> vec2 expr
   val scale_v2 : float_s expr -> vec2 expr -> vec2 expr
+  val neg_v2 : vec2 expr -> vec2 expr
   val add_v3 : vec3 expr -> vec3 expr -> vec3 expr
   val sub_v3 : vec3 expr -> vec3 expr -> vec3 expr
   val mul_v3 : vec3 expr -> vec3 expr -> vec3 expr
+  val div_v3 : vec3 expr -> vec3 expr -> vec3 expr
   val scale_v3 : float_s expr -> vec3 expr -> vec3 expr
+  val neg_v3 : vec3 expr -> vec3 expr
   val add_v4 : vec4 expr -> vec4 expr -> vec4 expr
+  val sub_v4 : vec4 expr -> vec4 expr -> vec4 expr
+  val mul_v4 : vec4 expr -> vec4 expr -> vec4 expr
+  val div_v4 : vec4 expr -> vec4 expr -> vec4 expr
   val scale_v4 : float_s expr -> vec4 expr -> vec4 expr
+  val neg_v4 : vec4 expr -> vec4 expr
 
   (** {2 Swizzles} *)
 

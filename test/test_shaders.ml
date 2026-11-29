@@ -235,6 +235,72 @@ let ppx_discard_fragment =
        } |}]
 ;;
 
+(* Local bindings, reassignment, shadowing in nested blocks, unary minus
+   on scalars and vectors, component-wise vec * vec / vec / vec, and the
+   full comparison + logical operator set. *)
+let ppx_locals_fragment =
+  [%shader.fragment
+    {| varying v_color : vec3;
+       uniform u_time : float;
+       void {
+         float t = u_time * 0.5;
+         vec3 base = vec3(0.2, 0.4, 0.6);
+         vec3 dbl = base + base;
+         bool c1 = t < 1.0;
+         bool c2 = t <= 1.0;
+         bool c3 = t > 0.0;
+         bool c4 = t >= 0.0;
+         bool c5 = t == 0.5;
+         bool c6 = t != 0.5;
+         int i = 1;
+         i = i + 2;
+         bool c7 = i < 3;
+         bool c8 = i <= 3;
+         bool c9 = i > 0;
+         bool c10 = i >= 3;
+         bool c11 = i == 3;
+         bool c12 = i != 3;
+         bool flag = (c1 && c2 && c3 && c4 && !c5 && c6)
+                     || (c7 && c8 && c9 && c10 && !c11 && c12);
+         vec2 uv = vec2(t, 1.0 - t);
+         vec3 prod = base * vec3(0.5, 0.25, 2.0);
+         vec3 quot = prod / vec3(1.0, 0.5, 4.0);
+         vec4 w = vec4(base, 1.0);
+         vec4 wn = -w;
+         vec2 un = -uv;
+         vec3 vn = -base;
+         float fn = -(t + 0.5);
+         int ineg = -i;
+         float acc = 0.0;
+         if (flag || t <= 0.1) {
+           float inner = t + 1.0;
+           acc = inner;
+         } else {
+           float t = 9.9;
+           acc = t;
+         }
+         frag_color = vec4(
+           base * (0.25 + acc) + dbl * 0.1 + prod * 0.01 + quot * 0.1
+           + vec3(wn.x, un.x, vn.x) * 0.001
+           + vec3(fn, float(ineg), uv.y) * 0.01,
+           1.0);
+       } |}]
+;;
+
+let ppx_locals_vertex =
+  [%shader.vertex
+    {| attribute position : vec3;
+       uniform u_mvp : mat4;
+       varying v_color : vec3;
+       void {
+         vec3 p = position * 0.5;
+         vec3 n = -p;
+         float s = 1.0;
+         v_color = vec3(s, s, s) * (p + n);
+         gl_Position = u_mvp * vec4(p, 1.0);
+       } |}]
+;;
+
 (* Minimal vertex shader: no inputs/varyings, constant gl_Position. *)
 let trivial_vertex =
   let vb = Vertex.create () in
@@ -492,6 +558,71 @@ let test_ppx_extended_syntax () =
   validate_wgsl_program ~label:"extended PPX syntax" wgsl;
   validate_glsl_es_program ~label:"PPX rg swizzle" rg;
   validate_wgsl_program ~label:"PPX discard" discard
+;;
+
+(* PPX ergonomics: local let bindings, unary minus, vec*vec / vec/vec,
+   and the full comparison/logical operator set. *)
+let test_ppx_ergonomics () =
+  let glsl =
+    compile_ok
+      ~label:"ppx ergonomics GLSL"
+      ~backend:GLSL
+      ppx_locals_vertex
+      ppx_locals_fragment
+  in
+  let glsl_es =
+    compile_ok
+      ~label:"ppx ergonomics GLSL ES"
+      ~backend:GLSL_ES
+      ppx_locals_vertex
+      ppx_locals_fragment
+  in
+  let wgsl =
+    compile_ok
+      ~label:"ppx ergonomics WGSL"
+      ~backend:WGSL
+      ppx_locals_vertex
+      ppx_locals_fragment
+  in
+  Alcotest.(check bool)
+    "GLSL emits local declarations"
+    true
+    (contains_sub glsl.fragment "float _l");
+  Alcotest.(check bool)
+    "GLSL emits vec local declarations"
+    true
+    (contains_sub glsl.fragment "vec3 _l");
+  Alcotest.(check bool)
+    "GLSL emits comparisons and logic"
+    true
+    (contains_sub glsl.fragment "<="
+     && contains_sub glsl.fragment ">="
+     && contains_sub glsl.fragment "=="
+     && contains_sub glsl.fragment "!="
+     && contains_sub glsl.fragment "&&"
+     && contains_sub glsl.fragment "||"
+     && contains_sub glsl.fragment "!");
+  Alcotest.(check bool)
+    "GLSL emits component-wise vec multiply"
+    true
+    (contains_sub glsl.fragment " * vec3(");
+  Alcotest.(check bool)
+    "GLSL emits unary minus"
+    true
+    (contains_sub glsl.fragment "= -" && contains_sub glsl.fragment "-(");
+  Alcotest.(check bool)
+    "WGSL emits mutable locals"
+    true
+    (contains_sub wgsl.fragment "var _l");
+  Alcotest.(check bool)
+    "WGSL emits comparisons and logic"
+    true
+    (contains_sub wgsl.fragment "<="
+     && contains_sub wgsl.fragment "&&"
+     && contains_sub wgsl.fragment "||");
+  validate_glsl_program ~label:"ppx ergonomics GLSL" glsl;
+  validate_glsl_es_program ~label:"ppx ergonomics GLSL ES" glsl_es;
+  validate_wgsl_program ~label:"ppx ergonomics WGSL" wgsl
 ;;
 
 (* ------------------------------------------------------------------ *)
@@ -1421,6 +1552,10 @@ let () =
             "scalar-vector, swizzle, fragment output, discard"
             `Slow
             test_ppx_extended_syntax
+        ; Alcotest.test_case
+            "local bindings, unary minus, vec ops, comparisons"
+            `Slow
+            test_ppx_ergonomics
         ] )
     ; ( "backends"
       , [ Alcotest.test_case "WGSL produces non-empty output" `Quick test_wgsl_non_empty

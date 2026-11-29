@@ -130,24 +130,36 @@ module Glsl = struct
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
     | Expr.V2mul (a, b) ->
       paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+    | Expr.V2div (a, b) ->
+      paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
     | Expr.V2scale (s, v) ->
       paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
+    | Expr.V2neg a ->
+      paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
     | Expr.V3add (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
     | Expr.V3sub (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
     | Expr.V3mul (a, b) ->
       paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+    | Expr.V3div (a, b) ->
+      paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
     | Expr.V3scale (s, v) ->
       paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
+    | Expr.V3neg a ->
+      paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
     | Expr.V4add (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
     | Expr.V4sub (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
     | Expr.V4mul (a, b) ->
       paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+    | Expr.V4div (a, b) ->
+      paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
     | Expr.V4scale (s, v) ->
       paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
+    | Expr.V4neg a ->
+      paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
     | Expr.V2x v -> go p_post v ^ ".x"
     | Expr.V2y v -> go p_post v ^ ".y"
     | Expr.V3x v -> go p_post v ^ ".x"
@@ -454,6 +466,9 @@ module Wgsl = struct
     | Expr.Normalize_v2 a -> uses_inverse_expr a
     | Expr.Normalize_v3 a -> uses_inverse_expr a
     | Expr.Normalize_v4 a -> uses_inverse_expr a
+    | Expr.V2neg a -> uses_inverse_expr a
+    | Expr.V3neg a -> uses_inverse_expr a
+    | Expr.V4neg a -> uses_inverse_expr a
     | Expr.Abs_f a -> uses_inverse_expr a
     | Expr.Dpdx_f a | Expr.Dpdy_f a | Expr.Fwidth_f a -> uses_inverse_expr a
     | Expr.Sign_f a -> uses_inverse_expr a
@@ -507,7 +522,8 @@ module Wgsl = struct
     | Expr.Vec3_of_v2_f (a, b) -> uses_inverse_expr a || uses_inverse_expr b
     | Expr.V2scale (a, b) -> uses_inverse_expr a || uses_inverse_expr b
     | Expr.Dot_v2 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.V2add (a, b) | Expr.V2sub (a, b) | Expr.V2mul (a, b) ->
+    | Expr.V2add (a, b) | Expr.V2sub (a, b) | Expr.V2mul (a, b)
+    | Expr.V2div (a, b) ->
       uses_inverse_expr a || uses_inverse_expr b
     | Expr.Vec4_of_v3_f (a, b) -> uses_inverse_expr a || uses_inverse_expr b
     | Expr.V3scale (a, b) -> uses_inverse_expr a || uses_inverse_expr b
@@ -515,11 +531,13 @@ module Wgsl = struct
     | Expr.Cross_v3 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
     | Expr.Distance_v3 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
     | Expr.Reflect_v3 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.V3add (a, b) | Expr.V3sub (a, b) | Expr.V3mul (a, b) ->
+    | Expr.V3add (a, b) | Expr.V3sub (a, b) | Expr.V3mul (a, b)
+    | Expr.V3div (a, b) ->
       uses_inverse_expr a || uses_inverse_expr b
     | Expr.V4scale (a, b) -> uses_inverse_expr a || uses_inverse_expr b
     | Expr.Dot_v4 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.V4add (a, b) | Expr.V4sub (a, b) | Expr.V4mul (a, b) ->
+    | Expr.V4add (a, b) | Expr.V4sub (a, b) | Expr.V4mul (a, b)
+    | Expr.V4div (a, b) ->
       uses_inverse_expr a || uses_inverse_expr b
     | Expr.Mat2_mul_vec2 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
     | Expr.Mat3_mul_vec3 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
@@ -705,24 +723,36 @@ module Wgsl = struct
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
     | Expr.V2mul (a, b) ->
       paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+    | Expr.V2div (a, b) ->
+      paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
     | Expr.V2scale (s, v) ->
       paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
+    | Expr.V2neg a ->
+      paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
     | Expr.V3add (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
     | Expr.V3sub (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
     | Expr.V3mul (a, b) ->
       paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+    | Expr.V3div (a, b) ->
+      paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
     | Expr.V3scale (s, v) ->
       paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
+    | Expr.V3neg a ->
+      paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
     | Expr.V4add (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
     | Expr.V4sub (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
     | Expr.V4mul (a, b) ->
       paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+    | Expr.V4div (a, b) ->
+      paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
     | Expr.V4scale (s, v) ->
       paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
+    | Expr.V4neg a ->
+      paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
     | Expr.V2x v -> go p_post v ^ ".x"
     | Expr.V2y v -> go p_post v ^ ".y"
     | Expr.V3x v -> go p_post v ^ ".x"

@@ -52,15 +52,21 @@ type _ t =
   | V2add : vec2 t * vec2 t -> vec2 t
   | V2sub : vec2 t * vec2 t -> vec2 t
   | V2mul : vec2 t * vec2 t -> vec2 t
+  | V2div : vec2 t * vec2 t -> vec2 t
   | V2scale : float_s t * vec2 t -> vec2 t
+  | V2neg : vec2 t -> vec2 t
   | V3add : vec3 t * vec3 t -> vec3 t
   | V3sub : vec3 t * vec3 t -> vec3 t
   | V3mul : vec3 t * vec3 t -> vec3 t
+  | V3div : vec3 t * vec3 t -> vec3 t
   | V3scale : float_s t * vec3 t -> vec3 t
+  | V3neg : vec3 t -> vec3 t
   | V4add : vec4 t * vec4 t -> vec4 t
   | V4sub : vec4 t * vec4 t -> vec4 t
   | V4mul : vec4 t * vec4 t -> vec4 t
+  | V4div : vec4 t * vec4 t -> vec4 t
   | V4scale : float_s t * vec4 t -> vec4 t
+  | V4neg : vec4 t -> vec4 t
   (* ---------------- Swizzles (component selection) ---------------- *)
   | V2x : vec2 t -> float_s t
   | V2y : vec2 t -> float_s t

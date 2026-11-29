@@ -135,50 +135,28 @@ let fresnel_fragment_shader =
        uniform u_time : float;
        uniform u_rim_power : float;
        void {
+         vec3 N = normalize(v_normal);
+         vec3 V = normalize(u_camera_pos - v_position);
+         vec3 L = normalize(u_light_dir);
+         vec3 L2 = normalize(vec3(0.9, 0.1, 0.4) - vec3(0.4, 0.8, 1.0));
+         vec3 H1 = normalize(L + V);
+         vec3 H2 = normalize(L2 + V);
+         float ndotl = max(dot(N, L), 0.0);
+         float ndotl2 = max(dot(N, L2), 0.0);
+         float ndoth1 = max(dot(N, H1), 0.0);
+         float ndoth2 = max(dot(N, H2), 0.0);
+         float ndotv = max(dot(N, V), 0.0);
+         float rim = pow(
+           smoothstep(0.0, 0.6, 1.0 - ndotv),
+           clamp(u_rim_power, 1.0, 8.0))
+           * (0.4 + 0.6 * sin(u_time));
          frag_color = vec4(
            v_color * mix(0.12, 0.25, 0.5 + 0.5 * sin(u_time))
-           + v_color * max(
-               dot(normalize(v_normal), normalize(u_light_dir)), 0.0)
-           + v_color * 0.5 * max(
-               dot(
-                 normalize(v_normal),
-                 normalize(
-                   vec3(0.9, 0.1, 0.4) - vec3(0.4, 0.8, 1.0))),
-               0.0)
-           + vec3(1.0, 0.9, 0.7) * (
-               pow(
-                 max(
-                   dot(
-                     normalize(v_normal),
-                     normalize(
-                       normalize(u_light_dir)
-                       + normalize(
-                           vec4(u_camera_pos - v_position, 0.0).xyz))),
-                   0.0),
-                 48.0) * 0.8)
-           + vec3(0.5, 0.7, 1.0) * (
-               pow(
-                 max(
-                   dot(
-                     normalize(v_normal),
-                     normalize(
-                       normalize(vec3(0.9, 0.1, 0.4) - vec3(0.4, 0.8, 1.0))
-                       + normalize(
-                           vec4(u_camera_pos - v_position, 0.0).xyz))),
-                   0.0),
-                 32.0) * 0.5)
-           + v_color * pow(
-               smoothstep(
-                 0.0,
-                 0.6,
-                 1.0 - max(
-                   dot(
-                     normalize(v_normal),
-                     normalize(
-                       vec4(u_camera_pos - v_position, 0.0).xyz)),
-                   0.0)),
-               clamp(u_rim_power, 1.0, 8.0))
-               * (0.4 + 0.6 * sin(u_time)),
+           + v_color * ndotl
+           + v_color * 0.5 * ndotl2
+           + vec3(1.0, 0.9, 0.7) * (pow(ndoth1, 48.0) * 0.8)
+           + vec3(0.5, 0.7, 1.0) * (pow(ndoth2, 32.0) * 0.5)
+           + v_color * rim,
            1.0);
        } |}]
 ;;

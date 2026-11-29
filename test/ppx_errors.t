@@ -124,3 +124,87 @@ are never assignable (checked again with a different payload shape).
                                                             ^
   Error: shader: cannot assign to fragment varying "v"
   [2]
+
+A local declaration whose initializer has the wrong type is rejected.
+
+  $ cat > c11.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { float t = vec3(1.0, 2.0, 3.0); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c11.ml
+  File "c11.ml", line 1, characters 42-43:
+  1 | let _ = [%shader.fragment {| void { float t = vec3(1.0, 2.0, 3.0); } |}];;
+                                                ^
+  Error: shader: type mismatch in declaration of "t": declared float, got vec3
+  [2]
+
+Component-wise multiplication requires matching vector widths.
+
+  $ cat > c12.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { vec3 a = vec3(1.0, 2.0, 3.0); vec3 b = a * vec2(1.0, 2.0); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c12.ml
+  File "c12.ml", line 1, characters 77-78:
+  1 | let _ = [%shader.fragment {| void { vec3 a = vec3(1.0, 2.0, 3.0); vec3 b = a * vec2(1.0, 2.0); } |}];;
+                                                                                   ^
+  Error: shader: unsupported operator * on these types
+  [2]
+
+Vectors do not support ordering comparisons.
+
+  $ cat > c13.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { vec3 a = vec3(1.0, 2.0, 3.0); bool b = a < a; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c13.ml
+  File "c13.ml", line 1, characters 77-78:
+  1 | let _ = [%shader.fragment {| void { vec3 a = vec3(1.0, 2.0, 3.0); bool b = a < a; } |}];;
+                                                                                   ^
+  Error: shader: unsupported operator < on these types
+  [2]
+
+Vectors do not support equality comparisons.
+
+  $ cat > c14.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { vec3 a = vec3(1.0, 2.0, 3.0); bool b = a == a; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c14.ml
+  File "c14.ml", line 1, characters 77-79:
+  1 | let _ = [%shader.fragment {| void { vec3 a = vec3(1.0, 2.0, 3.0); bool b = a == a; } |}];;
+                                                                                   ^^
+  Error: shader: unsupported operator == on these types
+  [2]
+
+Unary minus requires a numeric operand.
+
+  $ cat > c15.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { bool b = -(1.0 < 2.0); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c15.ml
+  File "c15.ml", line 1, characters 45-46:
+  1 | let _ = [%shader.fragment {| void { bool b = -(1.0 < 2.0); } |}];;
+                                                   ^
+  Error: shader: unsupported unary operator - on this type
+  [2]
+
+Logical negation requires a bool operand.
+
+  $ cat > c16.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { bool b = !1.0; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c16.ml
+  File "c16.ml", line 1, characters 45-46:
+  1 | let _ = [%shader.fragment {| void { bool b = !1.0; } |}];;
+                                                   ^
+  Error: shader: unsupported unary operator ! on this type
+  [2]
+
+Duplicate local names in the same scope are rejected.
+
+  $ cat > c17.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { float t = 1.0; float t = 2.0; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c17.ml
+  File "c17.ml", line 1, characters 57-58:
+  1 | let _ = [%shader.fragment {| void { float t = 1.0; float t = 2.0; } |}];;
+                                                               ^
+  Error: shader: duplicate local variable "t"
+  [2]
