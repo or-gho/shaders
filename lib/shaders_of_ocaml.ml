@@ -628,6 +628,65 @@ module Fn = struct
   ;;
 end
 
+(* ---- Monadic stage builders ---- *)
+
+(** A typed varying handle shared between a vertex output and a
+    fragment input. *)
+type 'a varying =
+  { vname : string
+  ; vty : 'a ty
+  }
+
+(* Shared state monad: the state is the list of declarations emitted so
+   far (in reverse order). Phantom-erased, so [Build.body] produces
+   shaders at [(stage, unit, unit, unit)] — pairable with each other
+   and validated by [check_interface] at [Compile.pair] time. *)
+module BuildM = struct
+  type decl =
+    | BAttr of Types.any_typ * string
+    | BUnif of Types.any_typ * string
+    | BVary of Types.any_typ * string
+    | BOut of Types.any_typ * string
+
+  type 'a t = decl list -> 'a * decl list
+
+  let return (a : 'a) : 'a t = fun s -> a, s
+
+  let bind (m : 'a t) (f : 'a -> 'b t) : 'b t =
+    fun s ->
+    let a, s' = m s in
+    f a s'
+  ;;
+
+  let map m f = bind m (fun x -> return (f x))
+
+  let names s =
+    List.map
+      (function
+        | BAttr (_, n) | BUnif (_, n) | BVary (_, n) | BOut (_, n) -> n)
+      s
+  ;;
+
+  let check kind name s = Shader.check_name kind name (names s)
+
+  let partition decls =
+    let attrs, unifs, varys, outs =
+      List.fold_left
+        (fun (attrs, unifs, varys, outs) d ->
+           match d with
+           | BAttr (ty, n) -> (ty, n) :: attrs, unifs, varys, outs
+           | BUnif (ty, n) -> attrs, (ty, n) :: unifs, varys, outs
+           | BVary (ty, n) -> attrs, unifs, (ty, n) :: varys, outs
+           | BOut (ty, n) -> attrs, unifs, varys, (ty, n) :: outs)
+        ([], [], [], [])
+        decls
+    in
+    List.rev attrs, List.rev unifs, List.rev varys, List.rev outs
+  ;;
+
+  let sort_varys varys = List.sort (fun (_, a) (_, b) -> String.compare a b) varys
+end
+
 (* ---- Stages ---- *)
 module Vertex = struct
   let create = Shader.create_vertex
@@ -645,6 +704,49 @@ module Vertex = struct
 
   let varying name ty builder = Shader.with_varying name ty builder
   let body builder main = Shader.vertex_body builder (fun pos -> main pos)
+
+  module Build = struct
+    type 'a t = 'a BuildM.t
+
+    let ( let* ) = BuildM.bind
+    let ( let+ ) m f = BuildM.map m f
+    let return = BuildM.return
+
+    let attribute name ty s =
+      BuildM.check "attribute" name s;
+      Expr.Var (ty, name), BuildM.BAttr (Types.Any ty, name) :: s
+    ;;
+
+    let uniform name ty s =
+      BuildM.check "uniform" name s;
+      Expr.Var (ty, name), BuildM.BUnif (Types.Any ty, name) :: s
+    ;;
+
+    let varying name ty s =
+      BuildM.check "varying" name s;
+      { vname = name; vty = ty }, BuildM.BVary (Types.Any ty, name) :: s
+    ;;
+
+    let write_varying (v : 'a varying) : 'a var = v.vty, v.vname
+
+    let ( <-- ) (v : 'a varying) (e : 'a expr) : vertex_stage stmt =
+      S.assign (write_varying v) e
+    ;;
+
+    let body prog main =
+      let env, decls = prog [] in
+      let attrs, unifs, varys, _ = BuildM.partition (List.rev decls) in
+      let glpos : vec4 Stmt.ref_ = Types.Vec4, "gl_Position" in
+      ( env
+      , { Shader.attrs
+        ; unifs
+        ; varys = BuildM.sort_varys varys
+        ; outs = []
+        ; position = Some glpos
+        ; body = main env glpos
+        } )
+    ;;
+  end
 end
 
 module Fragment = struct
@@ -663,6 +765,42 @@ module Fragment = struct
 
   let output = Shader.with_output
   let body = Shader.fragment_body
+
+  module Build = struct
+    type 'a t = 'a BuildM.t
+
+    let ( let* ) = BuildM.bind
+    let ( let+ ) m f = BuildM.map m f
+    let return = BuildM.return
+
+    let uniform name ty s =
+      BuildM.check "uniform" name s;
+      Expr.Var (ty, name), BuildM.BUnif (Types.Any ty, name) :: s
+    ;;
+
+    let varying (v : 'a varying) s =
+      BuildM.check "varying" v.vname s;
+      Expr.Var (v.vty, v.vname), BuildM.BVary (Types.Any v.vty, v.vname) :: s
+    ;;
+
+    let output name ty s =
+      BuildM.check "output" name s;
+      (ty, name), BuildM.BOut (Types.Any ty, name) :: s
+    ;;
+
+    let body prog main =
+      let env, decls = prog [] in
+      let _, unifs, varys, outs = BuildM.partition (List.rev decls) in
+      ( env
+      , { Shader.attrs = []
+        ; unifs
+        ; varys = BuildM.sort_varys varys
+        ; outs
+        ; position = None
+        ; body = main env
+        } )
+    ;;
+  end
 end
 
 (* ---- Compilation ---- *)

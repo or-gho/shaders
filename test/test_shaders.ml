@@ -370,6 +370,55 @@ let builder_fns_fragment =
                ])))
 ;;
 
+(* Paired monadic builders: Vertex.Build / Fragment.Build with let*/let+/
+   return, shared typed varying handles, and the (<--) write operator.
+   The fragment consumes the vertex's varying handles directly — names
+   and types cannot drift. *)
+type build_varying_env =
+  { env_pos : vec3 expr
+  ; env_scale : float_s expr
+  ; env_v_pos : vec3 varying
+  ; env_v_uv : vec2 varying
+  }
+
+type build_frag_env =
+  { f_v_pos : vec3 expr
+  ; f_v_uv : vec2 expr
+  ; f_scale : float_s expr
+  ; f_out : vec4 var
+  }
+
+let build_pair_varying_env, build_pair_vertex =
+  Vertex.Build.body
+    Vertex.Build.(
+      let* pos = attribute "position" Ty.vec3 in
+      let* scale = uniform "u_scale" Ty.float in
+      let* v_pos = varying "v_pos" Ty.vec3 in
+      let+ v_uv = varying "v_uv" Ty.vec2 in
+      { env_pos = pos; env_scale = scale; env_v_pos = v_pos; env_v_uv = v_uv })
+    (fun { env_pos = pos; env_scale = scale; env_v_pos = v_pos; env_v_uv = v_uv } glpos ->
+       let open Vertex.Build in
+       let open E.V3 in
+       [ v_pos <-- pos *. scale
+       ; v_uv <-- E.vec2 (E.v3x pos) (E.v3y pos)
+       ; S.assign glpos (E.vec4_of_vec3 (pos *. scale) (E.float 1.0))
+       ])
+;;
+
+let _, build_pair_fragment =
+  Fragment.Build.body
+    Fragment.Build.(
+      let* v_pos = varying build_pair_varying_env.env_v_pos in
+      let* v_uv = varying build_pair_varying_env.env_v_uv in
+      let* scale = uniform "u_scale" Ty.float in
+      let* out = output "frag_color" Ty.vec4 in
+      return { f_v_pos = v_pos; f_v_uv = v_uv; f_scale = scale; f_out = out })
+    (fun { f_v_pos = v_pos; f_v_uv = v_uv; f_scale = scale; f_out = out } ->
+       let open S.Syntax in
+       let open E.V3 in
+       [ out <-- E.vec4 (E.v2x v_uv) (E.v2y v_uv) (E.v3x (v_pos *. scale)) (E.float 1.0) ])
+;;
+
 (* Minimal vertex shader: no inputs/varyings, constant gl_Position. *)
 let trivial_vertex =
   let vb = Vertex.create () in
@@ -820,6 +869,34 @@ let test_kitchen_sink_external () =
   Alcotest.(check bool) "GLSL fragment non-empty" true (glsl.fragment <> "");
   Alcotest.(check bool) "WGSL vertex non-empty" true (wgsl.vertex <> "");
   Alcotest.(check bool) "WGSL fragment non-empty" true (wgsl.fragment <> "")
+;;
+
+(* 7b. Paired Vertex.Build / Fragment.Build shaders pass every external
+   validator; shared varying handles keep the interface linked. *)
+let test_build_pair_external () =
+  let glsl =
+    compile_ok
+      ~label:"build pair GLSL"
+      ~backend:GLSL
+      build_pair_vertex
+      build_pair_fragment
+  in
+  let wgsl =
+    compile_ok
+      ~label:"build pair WGSL"
+      ~backend:WGSL
+      build_pair_vertex
+      build_pair_fragment
+  in
+  validate_glsl_program ~label:"build pair GLSL" glsl;
+  validate_wgsl_program ~label:"build pair WGSL" wgsl;
+  Alcotest.(check bool)
+    "u_scale uniform reflected from both stages"
+    true
+    (List.exists
+       (fun u ->
+          u.uniform_name = "u_scale" && u.stages = [ Vertex_stage; Fragment_stage ])
+       glsl.uniforms)
 ;;
 
 (* ------------------------------------------------------------------ *)
@@ -1786,6 +1863,10 @@ let () =
             "kitchen-sink external validation"
             `Slow
             test_kitchen_sink_external
+        ; Alcotest.test_case
+            "Vertex.Build/Fragment.Build pair external validation"
+            `Slow
+            test_build_pair_external
         ] )
     ; ( "interface-validation"
       , [ Alcotest.test_case

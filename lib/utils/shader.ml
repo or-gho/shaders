@@ -169,7 +169,9 @@ let wgsl_keywords =
   ]
 ;;
 
-let check_name kind name (b : (_, _, _, _) builder) =
+let decl_names b = List.map snd (b.b_attrs @ b.b_unifs @ b.b_varys @ b.b_outs)
+
+let check_name kind name (existing : string list) =
   if not (is_ident name)
   then invalid_arg (Printf.sprintf "Shader: %S is not a valid identifier" name);
   if String.starts_with ~prefix:"gl_" name
@@ -196,8 +198,7 @@ let check_name kind name (b : (_, _, _, _) builder) =
   then invalid_arg (Printf.sprintf "Shader: %S is reserved" name);
   if String.starts_with ~prefix:"__" name
   then invalid_arg (Printf.sprintf "Shader: %S is reserved" name);
-  let existing = b.b_attrs @ b.b_unifs @ b.b_varys @ b.b_outs in
-  if List.exists (fun (_, n) -> n = name) existing
+  if List.mem name existing
   then invalid_arg (Printf.sprintf "Shader: duplicate %s %S" kind name)
 ;;
 
@@ -205,22 +206,22 @@ let create_vertex () = empty_builder ()
 let create_fragment () = empty_builder ()
 
 let with_attribute name ty b =
-  check_name "attribute" name b;
+  check_name "attribute" name (decl_names b);
   { b with b_attrs = (Any ty, name) :: b.b_attrs }, (ty, name)
 ;;
 
 let with_uniform name ty b =
-  check_name "uniform" name b;
+  check_name "uniform" name (decl_names b);
   { b with b_unifs = (Any ty, name) :: b.b_unifs }, (ty, name)
 ;;
 
 let with_varying name ty b =
-  check_name "varying" name b;
+  check_name "varying" name (decl_names b);
   { b with b_varys = (Any ty, name) :: b.b_varys }, (ty, name)
 ;;
 
 let with_output name ty b =
-  check_name "output" name b;
+  check_name "output" name (decl_names b);
   { b with b_outs = (Any ty, name) :: b.b_outs }, (ty, name)
 ;;
 

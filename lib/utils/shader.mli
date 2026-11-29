@@ -44,6 +44,8 @@ val with_output
   -> (fragment_stage, 'i, 'v, 'o) builder
   -> (fragment_stage, 'i, 'v, 'a * 'o) builder * 'a Stmt.ref_
 
+val check_name : string -> string -> string list -> unit
+
 val vertex_body
   :  (vertex_stage, 'i, 'v, unit) builder
   -> (Types.vec4 Stmt.ref_ -> vertex_stage Stmt.stmt list)

@@ -136,6 +136,13 @@ type ('stage, 'inputs, 'varyings, 'outputs) builder
 (** A finished shader. Only the body functions produce values of this type. *)
 type ('stage, 'inputs, 'varyings, 'outputs) shader
 
+(** A typed varying handle linking a vertex output to a fragment input.
+    Created by {!Vertex.Build.varying}; consumed by
+    {!Fragment.Build.varying}. Because the fragment receives the very
+    same handle, the varying's name and type cannot drift between
+    stages. *)
+type 'a varying
+
 (** {1 Type descriptors} *)
 
 module Ty : sig
@@ -669,6 +676,55 @@ module Vertex : sig
     :  (vertex_stage, 'i, 'v, unit) builder
     -> (vec4 var -> vertex_stage block)
     -> (vertex_stage, 'i, 'v, unit) shader
+
+  (** {2 Monadic builder}
+
+      [Build] hides the manual [let b, x = ... b in] threading behind
+      [let*] / [let+] / [return]. The computation produces an
+      environment record of handles; [body] runs it, emits the
+      declarations, and returns the environment alongside the shader so
+      the fragment stage can consume the same varying handles.
+
+      Shaders finished with [Build.body] carry no phantom interface
+      indices, so they can only be paired with other [Build] shaders via
+      {!Compile.pair} — the interface is still validated there. *)
+
+  module Build : sig
+    type 'a t
+
+    (** Sequencing. Use [Vertex.Build.( let* x = ... in ... )] or
+        [open Vertex.Build]. *)
+    val ( let* ) : 'a t -> ('a -> 'b t) -> 'b t
+
+    (** Map: [let+ x = m in f x] is [( let+ ) m (fun x -> f x)]. *)
+    val ( let+ ) : 'a t -> ('a -> 'b) -> 'b t
+
+    (** Produce the environment record consumed by {!body}. *)
+    val return : 'a -> 'a t
+
+    val attribute : string -> 'a ty -> 'a expr t
+    val uniform : string -> 'a ty -> 'a expr t
+
+    (** Declares a writable varying and returns its typed handle. The
+        handle is shared with {!Fragment.Build.varying}. *)
+    val varying : string -> 'a ty -> 'a varying t
+
+    (** The writable handle for [S.assign] / [S.Syntax.( <-- )] inside
+        the vertex body. *)
+    val write_varying : 'a varying -> 'a var
+
+    (** [v <-- e] assigns [e] to the varying [v] — shorthand for
+        [S.assign] on [write_varying v]. *)
+    val ( <-- ) : 'a varying -> 'a expr -> vertex_stage stmt
+
+    (** [body prog main] runs [prog], emits its declarations, and
+        finishes the shader. [main] receives the environment and the
+        [gl_Position] output; returns [env * shader]. *)
+    val body
+      :  'a t
+      -> ('a -> vec4 var -> vertex_stage block)
+      -> 'a * (vertex_stage, unit, unit, unit) shader
+  end
 end
 
 module Fragment : sig
@@ -696,6 +752,35 @@ module Fragment : sig
     :  (fragment_stage, unit, 'v, 'o) builder
     -> fragment_stage block
     -> (fragment_stage, unit, 'v, 'o) shader
+
+  (** {2 Monadic builder} — see {!Vertex.Build}.
+
+      Varyings are declared by passing the handle produced by
+      {!Vertex.Build.varying}, so name and type always match the vertex
+      output. *)
+
+  module Build : sig
+    type 'a t
+
+    val ( let* ) : 'a t -> ('a -> 'b t) -> 'b t
+    val ( let+ ) : 'a t -> ('a -> 'b) -> 'b t
+    val return : 'a -> 'a t
+    val uniform : string -> 'a ty -> 'a expr t
+
+    (** Links a varying declared by {!Vertex.Build.varying} and returns
+        it as a readable expression. *)
+    val varying : 'a varying -> 'a expr t
+
+    val output : string -> 'a ty -> 'a var t
+
+    (** [body prog main] runs [prog], emits its declarations, and
+        finishes the shader. [main] receives the environment; returns
+        [env * shader]. *)
+    val body
+      :  'a t
+      -> ('a -> fragment_stage block)
+      -> 'a * (fragment_stage, unit, unit, unit) shader
+  end
 end
 
 (** {1 Compilation} *)
