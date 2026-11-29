@@ -20,11 +20,6 @@ let make () =
     | Vertex_stage -> "vertex"
     | Fragment_stage -> "fragment"
   in
-  let is_sampler = function
-    | Sampler2d | Sampler3d | Sampler_cube | Sampler2d_array
-    | Sampler2d_shadow | Isampler2d | Usampler2d -> true
-    | _ -> false
-  in
   let canvas_gl_ref = React.useRef Js.Nullable.null in
   let canvas_gpu_ref = React.useRef Js.Nullable.null in
   let (status, set_status) = React.useState (fun () -> "Initializing...")
@@ -286,27 +281,21 @@ let make () =
     |> React.array
   in
   let wgsl_binding uniform stage =
-    let group = match stage with Vertex_stage -> 0 | Fragment_stage -> 1 in
-    let declared =
-      List.filter
-        (fun (candidate : Shaders_of_ocaml.uniform) ->
-           List.mem stage candidate.stages)
-        wgsl_program.uniforms
-    in
-    if is_sampler uniform.uniform_type then
-      let data_present = List.exists (fun item -> not (is_sampler item.uniform_type)) declared in
-      let samplers = List.filter (fun item -> is_sampler item.uniform_type) declared in
-      let rec sampler_index index = function
-        | [] -> 0
-        | item :: rest ->
-          if item.uniform_name = uniform.uniform_name then index
-          else sampler_index (index + 1) rest
-      in
-      let first_binding = (if data_present then 1 else 0) + (2 * sampler_index 0 samplers) in
-      Printf.sprintf "group %d: bindings %d (texture), %d (sampler)"
-        group first_binding (first_binding + 1)
-    else
-      Printf.sprintf "group %d: binding 0 (Uniforms.%s)" group uniform.uniform_name
+    match
+      List.find_opt
+        (fun (b : Shaders_of_ocaml.resource_binding) ->
+           b.resource_name = uniform.uniform_name && b.resource_stage = stage)
+        wgsl_program.bindings
+    with
+    | Some b ->
+      (match b.resource_sampler_binding with
+      | Some sampler_binding ->
+        Printf.sprintf "group %d: bindings %d (texture), %d (sampler)"
+          b.resource_group b.resource_binding sampler_binding
+      | None ->
+        Printf.sprintf "group %d: binding %d (Uniforms.%s)"
+          b.resource_group b.resource_binding uniform.uniform_name)
+    | None -> "unbound"
   in
   let uniform_rows =
     List.map

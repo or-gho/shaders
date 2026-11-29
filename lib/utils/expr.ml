@@ -150,3 +150,135 @@ type _ t =
 (* Existential wrapper so heterogeneous argument lists can be stored in
    [Call].  Built only through the typed façade. *)
 and packed = Pack : 'a t -> packed
+
+(* Generic depth-first traversal shared by all consumers (e.g. the WGSL
+   [_mat4_inverse] helper detection).  [exists p e] applies the
+   rank-2 predicate [p] to every node, including nodes nested inside
+   [Call] arguments. *)
+let children (type a) (e : a t) : packed list =
+  match e with
+  | Float_const _ | Int_const _ | UInt_const _ | Bool_const _ -> []
+  | Var _ | Frag_coord -> []
+  (* float_s -> float_s *)
+  | Fneg a
+  | Abs_f a
+  | Dpdx_f a
+  | Dpdy_f a
+  | Fwidth_f a
+  | Sign_f a
+  | Floor a
+  | Ceil a
+  | Fract a
+  | Sqrt a
+  | InverseSqrt a
+  | Exp a
+  | Log a
+  | Sin a
+  | Cos a
+  | Tan a
+  | Asin a
+  | Acos a
+  | Atan a -> [ Pack a ]
+  | Ineg a -> [ Pack a ]
+  | Not a -> [ Pack a ]
+  | Vec2_of_f a -> [ Pack a ]
+  | Vec3_of_f a -> [ Pack a ]
+  | Vec4_of_f a -> [ Pack a ]
+  | V2x a | V2y a -> [ Pack a ]
+  | V3x a | V3y a | V3z a -> [ Pack a ]
+  | V3xy a -> [ Pack a ]
+  | V4x a | V4y a | V4z a | V4w a -> [ Pack a ]
+  | V4xyz a -> [ Pack a ]
+  | V4xy a -> [ Pack a ]
+  | Length_v2 a -> [ Pack a ]
+  | Length_v3 a -> [ Pack a ]
+  | Length_v4 a -> [ Pack a ]
+  | Normalize_v2 a -> [ Pack a ]
+  | Normalize_v3 a -> [ Pack a ]
+  | Normalize_v4 a -> [ Pack a ]
+  | V2neg a -> [ Pack a ]
+  | V3neg a -> [ Pack a ]
+  | V4neg a -> [ Pack a ]
+  | Float_of_int a -> [ Pack a ]
+  | Int_of_float a -> [ Pack a ]
+  | UInt_of_int a -> [ Pack a ]
+  | Int_of_uint a -> [ Pack a ]
+  | Transpose_m2 a -> [ Pack a ]
+  | Transpose_m3 a -> [ Pack a ]
+  | Transpose_m4 a -> [ Pack a ]
+  | Determinant_m4 a -> [ Pack a ]
+  | Inverse_m4 a -> [ Pack a ]
+  (* float_s * float_s -> float_s *)
+  | Fadd (a, b)
+  | Fsub (a, b)
+  | Fmul (a, b)
+  | Fdiv (a, b)
+  | Pow (a, b)
+  | Atan2 (a, b)
+  | Min_f (a, b)
+  | Max_f (a, b)
+  | Step_f (a, b) -> [ Pack a; Pack b ]
+  (* float_s * float_s -> bool_s *)
+  | Flt (a, b) | Fle (a, b) | Fgt (a, b) | Fge (a, b) | Feq_f (a, b) | Fne_f (a, b) ->
+    [ Pack a; Pack b ]
+  (* int_s * int_s -> int_s *)
+  | Iadd (a, b) | Isub (a, b) | Imul (a, b) | Idiv (a, b) -> [ Pack a; Pack b ]
+  (* int_s * int_s -> bool_s *)
+  | Ilt (a, b) | Ile (a, b) | Igt (a, b) | Ige (a, b) | Ieq (a, b) | Ine (a, b) ->
+    [ Pack a; Pack b ]
+  | And (a, b) | Or (a, b) -> [ Pack a; Pack b ]
+  (* vec2 constructors *)
+  | Vec2_of_ff (a, b) -> [ Pack a; Pack b ]
+  (* vec3 constructors *)
+  | Vec3_of_v2_f (a, b) -> [ Pack a; Pack b ]
+  | Vec3_of_fff (a, b, c) -> [ Pack a; Pack b; Pack c ]
+  (* vec4 constructors *)
+  | Vec4_of_v3_f (a, b) -> [ Pack a; Pack b ]
+  | Vec4_of_v2_ff (a, b, c) -> [ Pack a; Pack b; Pack c ]
+  | Vec4_of_ffff (a, b, c, d) -> [ Pack a; Pack b; Pack c; Pack d ]
+  (* vec2 arithmetic: vec2 * vec2 -> vec2 *)
+  | V2add (a, b) | V2sub (a, b) | V2mul (a, b) | V2div (a, b) -> [ Pack a; Pack b ]
+  | V2scale (a, b) -> [ Pack a; Pack b ]
+  | Dot_v2 (a, b) -> [ Pack a; Pack b ]
+  (* vec3 arithmetic: vec3 * vec3 -> vec3 *)
+  | V3add (a, b)
+  | V3sub (a, b)
+  | V3mul (a, b)
+  | V3div (a, b)
+  | Cross_v3 (a, b)
+  | Reflect_v3 (a, b) -> [ Pack a; Pack b ]
+  | V3scale (a, b) -> [ Pack a; Pack b ]
+  | Dot_v3 (a, b) -> [ Pack a; Pack b ]
+  | Distance_v3 (a, b) -> [ Pack a; Pack b ]
+  (* vec4 arithmetic: vec4 * vec4 -> vec4 *)
+  | V4add (a, b) | V4sub (a, b) | V4mul (a, b) | V4div (a, b) -> [ Pack a; Pack b ]
+  | V4scale (a, b) -> [ Pack a; Pack b ]
+  | Dot_v4 (a, b) -> [ Pack a; Pack b ]
+  (* matrix ops *)
+  | Mat2_mul_vec2 (a, b) -> [ Pack a; Pack b ]
+  | Mat3_mul_vec3 (a, b) -> [ Pack a; Pack b ]
+  | Mat4_mul_vec4 (a, b) -> [ Pack a; Pack b ]
+  | Mat2_mul_mat2 (a, b) -> [ Pack a; Pack b ]
+  | Mat3_mul_mat3 (a, b) -> [ Pack a; Pack b ]
+  | Mat4_mul_mat4 (a, b) -> [ Pack a; Pack b ]
+  (* textures *)
+  | Texture2D (a, b) -> [ Pack a; Pack b ]
+  | Texture2DShadow (a, b) -> [ Pack a; Pack b ]
+  | TextureCube (a, b) -> [ Pack a; Pack b ]
+  | Texture2D_lod (a, b, c) -> [ Pack a; Pack b; Pack c ]
+  | TexelFetch2D (a, b, c) -> [ Pack a; Pack b; Pack c ]
+  | Refract_v3 (a, b, c) -> [ Pack a; Pack b; Pack c ]
+  | Clamp_f (a, b, c) | Mix_f (a, b, c) | Smoothstep_f (a, b, c) ->
+    [ Pack a; Pack b; Pack c ]
+  | Call (_, _, args) -> args
+;;
+
+let rec exists : type a. ('b. 'b t -> bool) -> a t -> bool =
+  fun p e ->
+  p e
+  || List.exists
+       (fun pk ->
+          match pk with
+          | Pack x -> exists p x)
+       (children e)
+;;

@@ -223,6 +223,7 @@ type frame =
   ; fragment_source : string
   ; attributes : attribute list
   ; uniforms : uniform list
+  ; bindings : resource_binding list
   ; vertex_data : Js.Typed_array.Float32Array.t
   ; mvp : Js.Typed_array.Float32Array.t
   ; model : Js.Typed_array.Float32Array.t
@@ -477,6 +478,11 @@ let make_uniform_bind_group device pipeline frame ~is_vertex texture_view sample
        | _ -> failwith ("Unsupported WebGPU uniform type for " ^ u.uniform_name))
     data_uniforms;
   let packed = uniform_bytes frame ~is_vertex in
+  let stage_bindings =
+    List.filter
+      (fun b -> b.resource_stage = stage && b.resource_group = group_index)
+      frame.bindings
+  in
   let entries : bind_group_entry list ref = ref [] in
   let buffers = ref [] in
   (match packed with
@@ -490,20 +496,27 @@ let make_uniform_bind_group device pipeline frame ~is_vertex texture_view sample
      in
      write_buffer (get_queue device) buffer 0 bytes;
      buffers := [ buffer ];
+     let ubo_binding =
+       match
+         List.find_opt (fun b -> b.resource_sampler_binding = None) stage_bindings
+       with
+       | Some b -> b.resource_binding
+       | None -> 0
+     in
      entries
-     := make_bind_group_entry ~binding:0 ~resource:[%mel.obj { buffer }] :: !entries);
-  let samplers = List.filter (fun u -> u.uniform_type = Sampler2d) uniforms in
-  let base_binding = if packed = None then 0 else 1 in
-  List.iteri
-    (fun index _ ->
-       let texture_binding = base_binding + (index * 2) in
-       let sampler_binding = texture_binding + 1 in
-       entries
-       := make_bind_group_entry ~binding:texture_binding ~resource:texture_view
-          :: !entries;
-       entries
-       := make_bind_group_entry ~binding:sampler_binding ~resource:sampler :: !entries)
-    samplers;
+     := make_bind_group_entry ~binding:ubo_binding ~resource:[%mel.obj { buffer }]
+        :: !entries);
+  List.iter
+    (fun b ->
+       match b.resource_sampler_binding with
+       | Some sampler_binding ->
+         entries
+         := make_bind_group_entry ~binding:b.resource_binding ~resource:texture_view
+            :: !entries;
+         entries
+         := make_bind_group_entry ~binding:sampler_binding ~resource:sampler :: !entries
+       | None -> ())
+    stage_bindings;
   if !entries = []
   then None
   else (

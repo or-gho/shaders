@@ -365,6 +365,7 @@ let webgpu_frame ?(yaw = 0.0) ?(pitch = 0.0) ?(zoom = 1.0) ~scene ~angle ~time (
   ; fragment_source = shader_program.fragment
   ; attributes = shader_program.attributes
   ; uniforms = shader_program.uniforms
+  ; bindings = shader_program.bindings
   ; vertex_data = Js.Typed_array.Float32Array.make (vertex_data_for_scene scene)
   ; mvp = Js.Typed_array.Float32Array.make (mvp_for ~yaw ~pitch ~zoom angle)
   ; model = Js.Typed_array.Float32Array.make (model_for ~yaw ~pitch angle)

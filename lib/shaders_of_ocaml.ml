@@ -84,11 +84,21 @@ type uniform =
   ; stages : shader_stage list
   }
 
+type resource_binding =
+  { resource_name : string
+  ; resource_type : shader_type
+  ; resource_stage : shader_stage
+  ; resource_group : int
+  ; resource_binding : int
+  ; resource_sampler_binding : int option
+  }
+
 type program =
   { vertex : string
   ; fragment : string
   ; attributes : attribute list
   ; uniforms : uniform list
+  ; bindings : resource_binding list
   }
 
 let reflection_type (Shader.Any ty) =
@@ -565,11 +575,27 @@ module Compile = struct
   let pair ?(backend = GLSL) vs fs =
     match Transpile.compile_pair backend vs fs with
     | Ok (vertex, fragment) ->
+      let to_binding stage (info : Transpile.Layout.uniform_info) =
+        { resource_name = info.unif_name
+        ; resource_type = reflection_type info.unif_ty
+        ; resource_stage = stage
+        ; resource_group = info.unif_group
+        ; resource_binding = info.unif_binding
+        ; resource_sampler_binding = info.unif_sampler_binding
+        }
+      in
+      let stage_bindings stage sh =
+        let group = if stage = Vertex_stage then 0 else 1 in
+        List.map
+          (to_binding stage)
+          (Transpile.Layout.uniforms ~group sh.Shader.unifs).ul_infos
+      in
       Ok
         { vertex
         ; fragment
         ; attributes = reflect_attributes vs.Shader.attrs
         ; uniforms = reflect_uniforms vs.Shader.unifs fs.Shader.unifs
+        ; bindings = stage_bindings Vertex_stage vs @ stage_bindings Fragment_stage fs
         }
     | Error msg -> Error (Interface_mismatch msg)
   ;;

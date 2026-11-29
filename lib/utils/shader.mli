@@ -8,6 +8,7 @@ type ('stage, 'inputs, 'varyings, 'outputs) t =
   ; unifs : (any_typ * string) list
   ; varys : (any_typ * string) list
   ; outs : (any_typ * string) list
+  ; position : Types.vec4 Stmt.ref_ option
   ; body : 'stage Stmt.stmt list
   }
 

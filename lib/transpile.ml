@@ -36,14 +36,151 @@ let paren ~prec ~min_prec s = if prec < min_prec then "(" ^ s ^ ")" else s
 
 (* avoid emitting "--x" which GLSL lexes as decrement *)
 let unary_minus_guard s = if String.length s > 0 && s.[0] = '-' then " " ^ s else s
-let filter_varys varys = List.filter (fun (_, name) -> name <> "gl_Position") varys
 
 (* User-defined helpers are emitted as [_fn_<name>] so they cannot collide
    with GLSL/WGSL builtins or user declarations. *)
 let fn_name name = "_fn_" ^ name
 
+(* Hoist user-defined helpers out of [main]; emitters decide ordering
+   and signature syntax per backend. *)
+let split_fns body =
+  let fns, rest =
+    List.partition
+      (fun s ->
+         match s with
+         | Stmt.Fn_def _ -> true
+         | _ -> false)
+      body
+  in
+  ( List.map
+      (fun s ->
+         match s with
+         | Stmt.Fn_def d -> d
+         | _ -> assert false)
+      fns
+  , rest )
+;;
+
 (* [Expr.packed] is existential; consumers match [Expr.Pack] inline and
    feed the inner expression to a GADT-polymorphic function. *)
+
+(* ================================================================== *)
+(* Layout: single source of truth for attribute locations and          *)
+(* uniform/sampler bindings.  Both shader emission and host reflection *)
+(* consume these records so they can never diverge.                    *)
+(* ================================================================== *)
+
+module Layout = struct
+  type attribute_info =
+    { attr_name : string
+    ; attr_ty : any_typ
+    ; attr_location : int
+    ; attr_width : int
+    }
+
+  type uniform_info =
+    { unif_name : string
+    ; unif_ty : any_typ
+    ; unif_group : int
+    ; unif_binding : int
+    ; unif_sampler_binding : int option
+    }
+
+  type uniform_layout =
+    { ul_data : (any_typ * string) list
+      (* non-sampler uniforms, in declaration order; packed into the
+       single [Uniforms] struct *)
+    ; ul_samplers : (any_typ * string * int * int) list
+      (* (ty, name, texture_binding, sampler_binding) in declaration order *)
+    ; ul_infos : uniform_info list
+    }
+
+  let is_sampler (Any t) =
+    match t with
+    | Types.Sampler2D
+    | Types.Sampler3D
+    | Types.SamplerCube
+    | Types.Sampler2DArray
+    | Types.Sampler2DShadow
+    | Types.ISampler2D
+    | Types.USampler2D -> true
+    | _ -> false
+  ;;
+
+  let sampler_kind (Any t) =
+    match t with
+    | Types.Sampler2DShadow -> Some "sampler_comparison"
+    | Types.Sampler2D | Types.Sampler3D | Types.SamplerCube | Types.Sampler2DArray ->
+      Some "sampler"
+    | _ -> None
+  ;;
+
+  let attr_width (Any t) =
+    match t with
+    | Types.Mat2 -> 2
+    | Types.Mat3 -> 3
+    | Types.Mat4 -> 4
+    | _ -> 1
+  ;;
+
+  (* Vertex attributes occupy consecutive locations; matrices consume
+     [attr_width] locations each (std140-style), matching the host-side
+     vertex buffer layout in [reflect_attributes]. *)
+  let attributes attrs : attribute_info list =
+    let next = ref 0 in
+    List.map
+      (fun (any, name) ->
+         let info =
+           { attr_name = name
+           ; attr_ty = any
+           ; attr_location = !next
+           ; attr_width = attr_width any
+           }
+         in
+         next := !next + info.attr_width;
+         info)
+      attrs
+  ;;
+
+  (* WGSL binding assignment for one stage's uniforms: non-sampler
+     uniforms share the [Uniforms] struct at binding 0; each sampler
+     uniform then claims two consecutive bindings (texture object then
+     sampler object) in declaration order.  [group] is the stage's
+     @group index (0 = vertex, 1 = fragment). *)
+  let uniforms ~group unifs : uniform_layout =
+    let data, samplers = List.partition (fun (any, _) -> not (is_sampler any)) unifs in
+    let first_sampler_binding = if data = [] then 0 else 1 in
+    let samplers_with_bindings =
+      List.mapi
+        (fun i (any, name) ->
+           let tex = first_sampler_binding + (i * 2) in
+           any, name, tex, tex + 1)
+        samplers
+    in
+    let infos =
+      (* data uniforms all live in the Uniforms struct at binding 0 *)
+      List.map
+        (fun (any, name) ->
+           { unif_name = name
+           ; unif_ty = any
+           ; unif_group = group
+           ; unif_binding = 0
+           ; unif_sampler_binding = None
+           })
+        data
+      @ List.map
+          (fun (any, name, tex, samp) ->
+             { unif_name = name
+             ; unif_ty = any
+             ; unif_group = group
+             ; unif_binding = tex
+             ; unif_sampler_binding = Some samp
+             })
+          samplers_with_bindings
+    in
+    { ul_data = data; ul_samplers = samplers_with_bindings; ul_infos = infos }
+  ;;
+end
 
 (* ================================================================== *)
 (* GLSL backend                                                        *)
@@ -346,24 +483,6 @@ module Glsl = struct
     | Stmt.Fn_def _ -> invalid_arg "transpile: function definitions must be top-level"
   ;;
 
-  let split_fns body =
-    let fns, rest =
-      List.partition
-        (fun s ->
-           match s with
-           | Stmt.Fn_def _ -> true
-           | _ -> false)
-        body
-    in
-    ( List.map
-        (fun s ->
-           match s with
-           | Stmt.Fn_def d -> d
-           | _ -> assert false)
-        fns
-    , rest )
-  ;;
-
   let ret_ty_name = function
     | None -> "void"
     | Some (Any ty) -> Types.glsl_name ty
@@ -408,25 +527,22 @@ module Glsl = struct
     if es
     then addf "#version 300 es\n\n%s" (emit_es_precision ())
     else addf "#version 330 core\n\n";
-    let location = ref 0 in
     List.iter
-      (fun (Any typ, name) ->
-         addf "layout(location = %d) in %s %s;\n" !location (Types.glsl_name typ) name;
-         location
-         := !location
-            +
-            match typ with
-            | Types.Mat2 -> 2
-            | Types.Mat3 -> 3
-            | Types.Mat4 -> 4
-            | _ -> 1)
-      sh.attrs;
+      (fun info ->
+         match info.Layout.attr_ty with
+         | Any typ ->
+           addf
+             "layout(location = %d) in %s %s;\n"
+             info.Layout.attr_location
+             (Types.glsl_name typ)
+             info.Layout.attr_name)
+      (Layout.attributes sh.attrs);
     List.iter
       (fun (Any typ, name) -> addf "uniform %s %s;\n" (Types.glsl_name typ) name)
       sh.unifs;
     List.iter
       (fun (Any typ, name) -> addf "out %s %s;\n" (Types.glsl_name typ) name)
-      (filter_varys sh.varys);
+      sh.varys;
     let fns, body = split_fns sh.body in
     emit_fn_defs b fns;
     addf "\nvoid main() {\n";
@@ -444,7 +560,7 @@ module Glsl = struct
     else addf "#version 330 core\n\n";
     List.iter
       (fun (Any typ, name) -> addf "in %s %s;\n" (Types.glsl_name typ) name)
-      (filter_varys sh.varys);
+      sh.varys;
     List.iter
       (fun (Any typ, name) -> addf "uniform %s %s;\n" (Types.glsl_name typ) name)
       sh.unifs;
@@ -472,43 +588,25 @@ module Wgsl = struct
     ; bool_unifs : string list
     ; varys : string list
     ; outs : string list
+    ; position : string option
     ; is_vertex : bool
     }
 
-  let is_sampler (Any t) =
-    match t with
-    | Types.Sampler2D
-    | Types.Sampler3D
-    | Types.SamplerCube
-    | Types.Sampler2DArray
-    | Types.Sampler2DShadow
-    | Types.ISampler2D
-    | Types.USampler2D -> true
-    | _ -> false
-  ;;
-
-  let sampler_kind (Any t) =
-    match t with
-    | Types.Sampler2DShadow -> Some "sampler_comparison"
-    | Types.Sampler2D | Types.Sampler3D | Types.SamplerCube | Types.Sampler2DArray ->
-      Some "sampler"
-    | _ -> None
-  ;;
-
   let ref_of scope name =
-    if name = "gl_Position"
-    then "output.position"
-    else if List.mem name scope.attrs
-    then "input." ^ name
-    else if List.mem name scope.bool_unifs
-    then "(uniforms." ^ name ^ " != 0u)"
-    else if List.mem name scope.unifs
-    then "uniforms." ^ name
-    else if List.mem name scope.varys
-    then if scope.is_vertex then "output." ^ name else "input." ^ name
-    else if List.mem name scope.outs
-    then "output." ^ name
-    else name
+    match scope.position with
+    | Some pos when pos = name -> "output.position"
+    | _ ->
+      if List.mem name scope.attrs
+      then "input." ^ name
+      else if List.mem name scope.bool_unifs
+      then "(uniforms." ^ name ^ " != 0u)"
+      else if List.mem name scope.unifs
+      then "uniforms." ^ name
+      else if List.mem name scope.varys
+      then if scope.is_vertex then "output." ^ name else "input." ^ name
+      else if List.mem name scope.outs
+      then "output." ^ name
+      else name
   ;;
 
   let sampler_name : type a. a Expr.t -> string = function
@@ -516,177 +614,14 @@ module Wgsl = struct
     | _ -> "samp"
   ;;
 
-  let rec uses_inverse_expr : type a. a Expr.t -> bool = function
-    | Expr.Inverse_m4 _ -> true
-    | Expr.Float_const _
-    | Expr.Int_const _
-    | Expr.UInt_const _
-    | Expr.Bool_const _
-    | Expr.Frag_coord
-    | Expr.Var _ -> false
-    | Expr.Fneg a -> uses_inverse_expr a
-    | Expr.Ineg a -> uses_inverse_expr a
-    | Expr.Not a -> uses_inverse_expr a
-    | Expr.Vec2_of_f a -> uses_inverse_expr a
-    | Expr.Vec3_of_f a -> uses_inverse_expr a
-    | Expr.Vec4_of_f a -> uses_inverse_expr a
-    | Expr.V2x a -> uses_inverse_expr a
-    | Expr.V2y a -> uses_inverse_expr a
-    | Expr.V3x a -> uses_inverse_expr a
-    | Expr.V3y a -> uses_inverse_expr a
-    | Expr.V3z a -> uses_inverse_expr a
-    | Expr.V3xy a -> uses_inverse_expr a
-    | Expr.V4x a -> uses_inverse_expr a
-    | Expr.V4y a -> uses_inverse_expr a
-    | Expr.V4z a -> uses_inverse_expr a
-    | Expr.V4w a -> uses_inverse_expr a
-    | Expr.V4xyz a -> uses_inverse_expr a
-    | Expr.V4xy a -> uses_inverse_expr a
-    | Expr.Length_v2 a -> uses_inverse_expr a
-    | Expr.Length_v3 a -> uses_inverse_expr a
-    | Expr.Length_v4 a -> uses_inverse_expr a
-    | Expr.Normalize_v2 a -> uses_inverse_expr a
-    | Expr.Normalize_v3 a -> uses_inverse_expr a
-    | Expr.Normalize_v4 a -> uses_inverse_expr a
-    | Expr.V2neg a -> uses_inverse_expr a
-    | Expr.V3neg a -> uses_inverse_expr a
-    | Expr.V4neg a -> uses_inverse_expr a
-    | Expr.Abs_f a -> uses_inverse_expr a
-    | Expr.Dpdx_f a | Expr.Dpdy_f a | Expr.Fwidth_f a -> uses_inverse_expr a
-    | Expr.Sign_f a -> uses_inverse_expr a
-    | Expr.Floor a -> uses_inverse_expr a
-    | Expr.Ceil a -> uses_inverse_expr a
-    | Expr.Fract a -> uses_inverse_expr a
-    | Expr.Sqrt a -> uses_inverse_expr a
-    | Expr.InverseSqrt a -> uses_inverse_expr a
-    | Expr.Exp a -> uses_inverse_expr a
-    | Expr.Log a -> uses_inverse_expr a
-    | Expr.Sin a -> uses_inverse_expr a
-    | Expr.Cos a -> uses_inverse_expr a
-    | Expr.Tan a -> uses_inverse_expr a
-    | Expr.Asin a -> uses_inverse_expr a
-    | Expr.Acos a -> uses_inverse_expr a
-    | Expr.Atan a -> uses_inverse_expr a
-    | Expr.Float_of_int a -> uses_inverse_expr a
-    | Expr.Int_of_float a -> uses_inverse_expr a
-    | Expr.UInt_of_int a -> uses_inverse_expr a
-    | Expr.Int_of_uint a -> uses_inverse_expr a
-    | Expr.Transpose_m2 a -> uses_inverse_expr a
-    | Expr.Transpose_m3 a -> uses_inverse_expr a
-    | Expr.Transpose_m4 a | Expr.Determinant_m4 a -> uses_inverse_expr a
-    | Expr.Fadd (a, b)
-    | Expr.Fsub (a, b)
-    | Expr.Fmul (a, b)
-    | Expr.Fdiv (a, b)
-    | Expr.Flt (a, b)
-    | Expr.Fle (a, b)
-    | Expr.Fgt (a, b)
-    | Expr.Fge (a, b)
-    | Expr.Feq_f (a, b)
-    | Expr.Fne_f (a, b)
-    | Expr.Vec2_of_ff (a, b)
-    | Expr.Pow (a, b)
-    | Expr.Atan2 (a, b)
-    | Expr.Min_f (a, b)
-    | Expr.Max_f (a, b)
-    | Expr.Step_f (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Iadd (a, b)
-    | Expr.Isub (a, b)
-    | Expr.Imul (a, b)
-    | Expr.Idiv (a, b)
-    | Expr.Ilt (a, b)
-    | Expr.Ile (a, b)
-    | Expr.Igt (a, b)
-    | Expr.Ige (a, b)
-    | Expr.Ieq (a, b)
-    | Expr.Ine (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.And (a, b) | Expr.Or (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Vec3_of_v2_f (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.V2scale (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Dot_v2 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.V2add (a, b) | Expr.V2sub (a, b) | Expr.V2mul (a, b) | Expr.V2div (a, b) ->
-      uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Vec4_of_v3_f (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.V3scale (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Dot_v3 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Cross_v3 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Distance_v3 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Reflect_v3 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.V3add (a, b) | Expr.V3sub (a, b) | Expr.V3mul (a, b) | Expr.V3div (a, b) ->
-      uses_inverse_expr a || uses_inverse_expr b
-    | Expr.V4scale (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Dot_v4 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.V4add (a, b) | Expr.V4sub (a, b) | Expr.V4mul (a, b) | Expr.V4div (a, b) ->
-      uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Mat2_mul_vec2 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Mat3_mul_vec3 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Mat4_mul_vec4 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Mat2_mul_mat2 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Mat3_mul_mat3 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Mat4_mul_mat4 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Texture2D (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Texture2DShadow (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.TextureCube (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.Vec3_of_fff (a, b, c)
-    | Expr.Clamp_f (a, b, c)
-    | Expr.Mix_f (a, b, c)
-    | Expr.Smoothstep_f (a, b, c) ->
-      uses_inverse_expr a || uses_inverse_expr b || uses_inverse_expr c
-    | Expr.Vec4_of_v2_ff (a, b, c) ->
-      uses_inverse_expr a || uses_inverse_expr b || uses_inverse_expr c
-    | Expr.Refract_v3 (a, b, c) ->
-      uses_inverse_expr a || uses_inverse_expr b || uses_inverse_expr c
-    | Expr.Texture2D_lod (a, b, c) ->
-      uses_inverse_expr a || uses_inverse_expr b || uses_inverse_expr c
-    | Expr.TexelFetch2D (a, b, c) ->
-      uses_inverse_expr a || uses_inverse_expr b || uses_inverse_expr c
-    | Expr.Vec4_of_ffff (a, b, c, d) ->
-      uses_inverse_expr a
-      || uses_inverse_expr b
-      || uses_inverse_expr c
-      || uses_inverse_expr d
-    | Expr.Call (_, _, args) ->
-      List.exists
-        (fun a ->
-           match a with
-           | Expr.Pack e -> uses_inverse_expr e)
-        args
-  ;;
-
-  let rec uses_inverse_stmt : type a. a Stmt.stmt -> bool = function
-    | Stmt.Assign ((_, _), e) -> uses_inverse_expr e
-    | Stmt.Let (typ, _, e) ->
-      ignore typ;
-      uses_inverse_expr e
-    | Stmt.Decl_var (typ, _, e) ->
-      ignore typ;
-      uses_inverse_expr e
-    | Stmt.Expr_stmt e -> uses_inverse_expr e
-    | Stmt.Return e -> uses_inverse_expr e
-    | Stmt.If (c, thn, els) ->
-      uses_inverse_expr c
-      || List.exists uses_inverse_stmt thn
-      || List.exists uses_inverse_stmt els
-    | Stmt.For (_, s, e, body) ->
-      uses_inverse_expr s || uses_inverse_expr e || List.exists uses_inverse_stmt body
-    | Stmt.While (c, body) | Stmt.DoWhile (body, c) ->
-      uses_inverse_expr c || List.exists uses_inverse_stmt body
-    | Stmt.Switch (e, cases, dflt) ->
-      uses_inverse_expr e
-      || List.exists (fun (_, b) -> List.exists uses_inverse_stmt b) cases
-      ||
-        (match dflt with
-        | None -> false
-        | Some b -> List.exists uses_inverse_stmt b)
-    | Stmt.Block body -> List.exists uses_inverse_stmt body
-    | Stmt.Fn_def d -> List.exists uses_inverse_stmt d.Stmt.fd_body
-    | Stmt.Fn_apply (_, args) ->
-      List.exists
-        (fun a ->
-           match a with
-           | Expr.Pack e -> uses_inverse_expr e)
-        args
-    | Stmt.Break | Stmt.Continue | Stmt.Discard | Stmt.Return_unit -> false
+  let uses_inverse_stmt body =
+    Stmt.exists
+      (fun (type a) (e : a Expr.t) ->
+         match e with
+         | Expr.Inverse_m4 _ -> true
+         | _ -> false)
+      (fun (type s) (_ : s Stmt.stmt) -> false)
+      body
   ;;
 
   let mat4_inverse_helper =
@@ -1049,24 +984,6 @@ module Wgsl = struct
     | Stmt.Fn_def _ -> invalid_arg "transpile: function definitions must be top-level"
   ;;
 
-  let split_fns body =
-    let fns, rest =
-      List.partition
-        (fun s ->
-           match s with
-           | Stmt.Fn_def _ -> true
-           | _ -> false)
-        body
-    in
-    ( List.map
-        (fun s ->
-           match s with
-           | Stmt.Fn_def d -> d
-           | _ -> assert false)
-        fns
-    , rest )
-  ;;
-
   let emit_fn_defs b scope fns =
     List.iter
       (fun fd ->
@@ -1096,48 +1013,48 @@ module Wgsl = struct
   let emit_location_struct name fields =
     let b = Buffer.create 256 in
     Buffer.add_string b (Printf.sprintf "struct %s {\n" name);
-    List.iteri
-      (fun i (Any typ, n) ->
+    List.iter
+      (fun (Any typ, n, loc) ->
          Buffer.add_string
            b
-           (Printf.sprintf "  @location(%d) %s: %s,\n" i n (Types.wgsl_name typ)))
+           (Printf.sprintf "  @location(%d) %s: %s,\n" loc n (Types.wgsl_name typ)))
       fields;
     Buffer.add_string b "}\n\n";
     Buffer.contents b
   ;;
 
-  let emit_vertex_output_struct varys_no_pos =
+  let emit_vertex_output_struct fields =
     let b = Buffer.create 512 in
     Buffer.add_string b "struct VertexOutput {\n";
     Buffer.add_string b "  @builtin(position) position: vec4<f32>,\n";
-    List.iteri
-      (fun i (Any typ, n) ->
+    List.iter
+      (fun (Any typ, n, loc) ->
          Buffer.add_string
            b
-           (Printf.sprintf "  @location(%d) %s: %s,\n" i n (Types.wgsl_name typ)))
-      varys_no_pos;
+           (Printf.sprintf "  @location(%d) %s: %s,\n" loc n (Types.wgsl_name typ)))
+      fields;
     Buffer.add_string b "}\n\n";
     Buffer.contents b
   ;;
 
-  let emit_fragment_input_struct varys_no_pos =
+  let emit_fragment_input_struct fields =
     let b = Buffer.create 512 in
     Buffer.add_string b "struct FragmentInput {\n";
     Buffer.add_string b "  @builtin(position) position: vec4<f32>,\n";
-    List.iteri
-      (fun i (Any typ, n) ->
+    List.iter
+      (fun (Any typ, n, loc) ->
          Buffer.add_string
            b
-           (Printf.sprintf "  @location(%d) %s: %s,\n" i n (Types.wgsl_name typ)))
-      varys_no_pos;
+           (Printf.sprintf "  @location(%d) %s: %s,\n" loc n (Types.wgsl_name typ)))
+      fields;
     Buffer.add_string b "}\n\n";
     Buffer.contents b
   ;;
 
   let emit_uniforms b ~group unifs =
-    let data_unifs, tex_unifs = List.partition (fun (t, _) -> not (is_sampler t)) unifs in
-    let binding = ref 0 in
-    if data_unifs <> []
+    let open Layout in
+    let ul = uniforms ~group unifs in
+    if ul.ul_data <> []
     then (
       Buffer.add_string b "struct Uniforms {\n";
       List.iter
@@ -1148,68 +1065,73 @@ module Wgsl = struct
              | _ -> Types.wgsl_name typ
            in
            Buffer.add_string b (Printf.sprintf "  %s: %s,\n" n member_type))
-        data_unifs;
+        ul.ul_data;
       Buffer.add_string b "}\n\n";
       Buffer.add_string
         b
-        (Printf.sprintf
-           "@group(%d) @binding(%d) var<uniform> uniforms: Uniforms;\n"
-           group
-           !binding);
-      incr binding);
+        (Printf.sprintf "@group(%d) @binding(0) var<uniform> uniforms: Uniforms;\n" group));
     List.iter
-      (fun ((Any typ as at), n) ->
-         Buffer.add_string
-           b
-           (Printf.sprintf
-              "@group(%d) @binding(%d) var %s: %s;\n"
-              group
-              !binding
-              n
-              (Types.wgsl_name typ));
-         incr binding;
-         match sampler_kind at with
-         | Some sk ->
+      (fun (any, n, tex_binding, samp_binding) ->
+         match any with
+         | Any typ ->
            Buffer.add_string
              b
              (Printf.sprintf
-                "@group(%d) @binding(%d) var %s_sampler: %s;\n"
+                "@group(%d) @binding(%d) var %s: %s;\n"
                 group
-                !binding
+                tex_binding
                 n
-                sk);
-           incr binding
-         | None -> ())
-      tex_unifs;
-    if data_unifs <> [] || tex_unifs <> [] then Buffer.add_string b "\n";
-    let data_names = List.map snd data_unifs in
+                (Types.wgsl_name typ));
+           (match sampler_kind any with
+            | Some sk ->
+              Buffer.add_string
+                b
+                (Printf.sprintf
+                   "@group(%d) @binding(%d) var %s_sampler: %s;\n"
+                   group
+                   samp_binding
+                   n
+                   sk)
+            | None -> ()))
+      ul.ul_samplers;
+    if ul.ul_data <> [] || ul.ul_samplers <> [] then Buffer.add_string b "\n";
+    let data_names = List.map snd ul.ul_data in
     let bool_names =
       List.filter_map
         (fun (Any typ, n) ->
            match typ with
            | Types.Bool -> Some n
            | _ -> None)
-        data_unifs
+        ul.ul_data
     in
     data_names, bool_names
+  ;;
+
+  let located fields = List.mapi (fun i (t, n) -> t, n, i) fields
+
+  let attr_fields attrs =
+    List.map
+      (fun info -> info.Layout.attr_ty, info.Layout.attr_name, info.Layout.attr_location)
+      (Layout.attributes attrs)
   ;;
 
   (* ----- vertex shader ----- *)
   let emit_vertex (sh : (Shader.vertex_stage, _, _, _) Shader.t) : string =
     let b = Buffer.create 4096 in
     let addf fmt = Printf.ksprintf (Buffer.add_string b) fmt in
-    let varys_no_pos = filter_varys sh.varys in
+    let varys = sh.varys in
     if sh.attrs <> []
-    then Buffer.add_string b (emit_location_struct "VertexInput" sh.attrs);
-    Buffer.add_string b (emit_vertex_output_struct varys_no_pos);
+    then Buffer.add_string b (emit_location_struct "VertexInput" (attr_fields sh.attrs));
+    Buffer.add_string b (emit_vertex_output_struct (located varys));
     let data_unif_names, bool_unif_names = emit_uniforms b ~group:0 sh.unifs in
-    if List.exists uses_inverse_stmt sh.body then Buffer.add_string b mat4_inverse_helper;
+    if uses_inverse_stmt sh.body then Buffer.add_string b mat4_inverse_helper;
     let scope =
       { attrs = List.map snd sh.attrs
       ; unifs = data_unif_names
       ; bool_unifs = bool_unif_names
-      ; varys = List.map snd varys_no_pos
+      ; varys = List.map snd varys
       ; outs = []
+      ; position = Option.map snd sh.position
       ; is_vertex = true
       }
     in
@@ -1228,20 +1150,21 @@ module Wgsl = struct
   let emit_fragment (sh : (Shader.fragment_stage, _, _, _) Shader.t) : string =
     let b = Buffer.create 4096 in
     let addf fmt = Printf.ksprintf (Buffer.add_string b) fmt in
-    let varys_no_pos = filter_varys sh.varys in
-    Buffer.add_string b (emit_fragment_input_struct varys_no_pos);
+    let varys = sh.varys in
+    Buffer.add_string b (emit_fragment_input_struct (located varys));
     if sh.outs <> []
-    then Buffer.add_string b (emit_location_struct "FragmentOutput" sh.outs);
+    then Buffer.add_string b (emit_location_struct "FragmentOutput" (located sh.outs));
     let data_unif_names, bool_unif_names = emit_uniforms b ~group:1 sh.unifs in
-    if List.exists uses_inverse_stmt sh.body then Buffer.add_string b mat4_inverse_helper;
+    if uses_inverse_stmt sh.body then Buffer.add_string b mat4_inverse_helper;
     let params = "input: FragmentInput" in
     let ret = if sh.outs <> [] then " -> FragmentOutput" else "" in
     let scope =
       { attrs = []
       ; unifs = data_unif_names
       ; bool_unifs = bool_unif_names
-      ; varys = List.map snd varys_no_pos
+      ; varys = List.map snd varys
       ; outs = List.map snd sh.outs
+      ; position = None
       ; is_vertex = false
       }
     in
@@ -1265,8 +1188,8 @@ let check_interface
       (f : (Shader.fragment_stage, _, _, _) Shader.t)
   : (unit, string) result
   =
-  let v_varys = filter_varys v.varys in
-  let f_varys = filter_varys f.varys in
+  let v_varys = v.varys in
+  let f_varys = f.varys in
   let rec check_uniforms = function
     | [] -> Ok ()
     | (vt, vn) :: rest ->

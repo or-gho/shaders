@@ -157,6 +157,7 @@ Discovered while authoring the Fresnel multi-light scene (`web/scene.ml`):
 - **Helper functions cannot read stage inputs:** Varyings, attributes, fragment outputs, `frag_coord()`, and `gl_Position` are `main`-scope only; helpers must receive them as parameters. Uniforms, parameters, locals, and builtins are allowed inside helpers.
 - **No loops:** `for`/`while` are not supported in `[%shader.*]` bodies; repeated work must be unrolled or expressed with `step`/`smoothstep` math.
 - **Sampler types:** The PPX recognizes only `sampler2D`; `samplerCube`, `sampler3D`, and shadow samplers require the builder API.
+- **Matrix vertex attributes are GLSL-only:** WGSL entry points accept only scalar/vector inputs, so `mat2`/`mat3`/`mat4` attributes cannot be used with the WGSL backend (they would need column-vector decomposition). Locations are still assigned consistently for GLSL and reflection.
 - **WGSL uniform packing:** `struct Uniforms` relies on natural WGSL member alignment (vec3 → 16-byte align/12-byte size, f32 → 4/4, mat4x4 → 16/64). Host code packing uniform buffers must replicate these offsets exactly — see `wgsl_member_layout` in `web/webgpu.ml`.
 
 ---

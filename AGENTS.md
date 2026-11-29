@@ -18,3 +18,11 @@ Before writing or modifying any code:
    - Editing `dune` files or `test/` suites -> read `.agents/skills/dune-testing.md`
    - Writing GPU shaders -> read `.agents/skills/shaders-dsl.md`
 
+## Design Principles
+
+1. **Surface-First Design:** Propose `.mli` changes and a ~10-line usage snippet before modifying `.ml` files.
+2. **Curated Public `.mli`:** Keep internal AST nodes and PPX expansion helpers (`pack`, `call`, `param`, `fn_def`, `fcall`) out of the top-level public API; expose them via a `Private` submodule when the PPX needs access.
+3. **Single Source of Truth:** Compute layout/binding metadata once on the IR and drive both shader emission and runtime reflection from it. Never duplicate ~90-arm AST matches across backends when a shared traversal or target record suffices.
+4. **No Stringly-Typed Magic:** Model stage semantics (`gl_Position`, `frag_coord`, `frag_color`) explicitly in types/records rather than filtering magic strings.
+5. **Dogfood Gate:** Every ergonomic batch must refactor at least one real shader in `web/scene.ml` or `web/` renderer code and pass `just check`, `just test` (with `naga` + `glslangValidator`), and `npm run web:test`.
+

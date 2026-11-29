@@ -60,6 +60,8 @@ type program =
   ; fragment : string (** GLSL or WGSL source for the fragment stage. *)
   ; attributes : attribute list (** Vertex attributes and assigned locations. *)
   ; uniforms : uniform list (** Declared uniforms and the stages using them. *)
+  ; bindings : resource_binding list
+    (** Per-uniform WGSL [@group]/[@binding] layout (see {!resource_binding}). *)
   }
 
 and shader_type =
@@ -104,6 +106,24 @@ and uniform =
   { uniform_name : string
   ; uniform_type : shader_type
   ; stages : shader_stage list
+  }
+
+(** One uniform's resource binding, computed once by the compiler and
+    shared by WGSL emission and host bind-group setup.  [resource_group]
+    and [resource_binding] are the explicit [@group]/[@binding] layout
+    used by WGSL; GLSL/GLSL ES assigns uniform locations dynamically at
+    link time and ignores them.  For sampler uniforms
+    [resource_binding] is the texture object's binding and
+    [resource_sampler_binding] is [Some] of the paired sampler object's
+    binding; for data uniforms [resource_binding] is the shared
+    [Uniforms] buffer binding and [resource_sampler_binding] is [None]. *)
+and resource_binding =
+  { resource_name : string
+  ; resource_type : shader_type
+  ; resource_stage : shader_stage
+  ; resource_group : int
+  ; resource_binding : int
+  ; resource_sampler_binding : int option
   }
 
 type error =

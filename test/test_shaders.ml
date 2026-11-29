@@ -566,8 +566,17 @@ let test_matrix_attribute_reflection_location () =
     "GLSL input location follows matrix columns"
     true
     (contains_sub program.vertex "layout(location = 4) in vec3 position;");
-  validate_glsl_es_program ~label:"matrix attribute locations" program
+  validate_glsl_es_program ~label:"matrix attribute locations" program;
+  let wgsl = compile_ok ~label:"matrix attribute WGSL" ~backend:WGSL vs fs in
+  Alcotest.(check bool)
+    "WGSL attribute location follows matrix columns"
+    true
+    (contains_sub wgsl.vertex "@location(4) position: vec3<f32>")
 ;;
+
+(* WGSL entry points only accept scalar/vector inputs, so naga rejects
+     the mat4 attribute itself; the @location layout is still asserted
+     above and naga-validated on the vec-only shaders elsewhere. *)
 
 let test_ppx_sampler_texture () =
   let glsl =
@@ -600,6 +609,28 @@ let test_ppx_sampler_texture () =
     "WGSL sampler binding emitted"
     true
     (contains_sub wgsl.fragment "var tex_sampler: sampler");
+  Alcotest.(check bool)
+    "bindings reflect vertex uniform buffer"
+    true
+    (List.exists
+       (fun (b : resource_binding) ->
+          b.resource_name = "mvp"
+          && b.resource_stage = Vertex_stage
+          && b.resource_group = 0
+          && b.resource_binding = 0
+          && b.resource_sampler_binding = None)
+       wgsl.bindings);
+  Alcotest.(check bool)
+    "bindings reflect fragment sampler pair"
+    true
+    (List.exists
+       (fun (b : resource_binding) ->
+          b.resource_name = "tex"
+          && b.resource_stage = Fragment_stage
+          && b.resource_group = 1
+          && b.resource_binding = 0
+          && b.resource_sampler_binding = Some 1)
+       wgsl.bindings);
   validate_glsl_es_program ~label:"PPX sampler GLSL" glsl;
   validate_wgsl_program ~label:"PPX sampler WGSL" wgsl
 ;;

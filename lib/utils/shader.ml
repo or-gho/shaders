@@ -19,6 +19,7 @@ type ('stage, 'inputs, 'varyings, 'outputs) t =
   ; unifs : (any_typ * string) list
   ; varys : (any_typ * string) list
   ; outs : (any_typ * string) list
+  ; position : Types.vec4 Stmt.ref_ option
   ; body : 'stage Stmt.stmt list
   }
 
@@ -233,6 +234,7 @@ let vertex_body b main =
   ; unifs = List.rev b.b_unifs
   ; varys = sorted_varys b.b_varys
   ; outs = []
+  ; position = Some gl_position
   ; body = main gl_position
   }
 ;;
@@ -242,6 +244,7 @@ let fragment_body b body =
   ; unifs = List.rev b.b_unifs
   ; varys = sorted_varys b.b_varys
   ; outs = List.rev b.b_outs
+  ; position = None
   ; body
   }
 ;;
