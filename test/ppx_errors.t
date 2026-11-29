@@ -208,3 +208,137 @@ Duplicate local names in the same scope are rejected.
                                                                ^
   Error: shader: duplicate local variable "t"
   [2]
+
+Helpers cannot read stage inputs; they must be passed as parameters.
+
+  $ cat > c18.ml <<'EOF'
+  > let _ = [%shader.fragment {| varying v : vec3; float f() { return v.x; } void { frag_color = vec4(f(), 0.0, 0.0, 1.0); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c18.ml
+  File "c18.ml", line 1, characters 66-67:
+  1 | let _ = [%shader.fragment {| varying v : vec3; float f() { return v.x; } void { frag_color = vec4(f(), 0.0, 0.0, 1.0); } |}];;
+                                                                        ^
+  Error: shader: "v" cannot be read inside a helper function; pass it as a
+         parameter
+  [2]
+
+frag_coord() cannot be used inside a helper.
+
+  $ cat > c19.ml <<'EOF'
+  > let _ = [%shader.fragment {| vec4 f() { return frag_coord(); } void { frag_color = f(); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c19.ml
+  File "c19.ml", line 1, characters 47-57:
+  1 | let _ = [%shader.fragment {| vec4 f() { return frag_coord(); } void { frag_color = f(); } |}];;
+                                                     ^^^^^^^^^^
+  Error: shader: frag_coord() cannot be used inside a helper function; pass it
+         as a parameter
+  [2]
+
+Helper calls check argument counts.
+
+  $ cat > c20.ml <<'EOF'
+  > let _ = [%shader.fragment {| float add(float a, float b) { return a + b; } void { float x = add(1.0); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c20.ml
+  File "c20.ml", line 1, characters 92-95:
+  1 | let _ = [%shader.fragment {| float add(float a, float b) { return a + b; } void { float x = add(1.0); } |}];;
+                                                                                                  ^^^
+  Error: shader: add expects 2 argument(s), got 1
+  [2]
+
+Helper calls check argument types.
+
+  $ cat > c21.ml <<'EOF'
+  > let _ = [%shader.fragment {| float add(float a, float b) { return a + b; } void { float x = add(1.0, vec3(1.0)); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c21.ml
+  File "c21.ml", line 1, characters 92-95:
+  1 | let _ = [%shader.fragment {| float add(float a, float b) { return a + b; } void { float x = add(1.0, vec3(1.0)); } |}];;
+                                                                                                  ^^^
+  Error: shader: add: argument type mismatch: expected float, got vec3
+  [2]
+
+Return expressions must match the helper's return type.
+
+  $ cat > c22.ml <<'EOF'
+  > let _ = [%shader.fragment {| float f() { return vec3(1.0, 2.0, 3.0); } void { } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c22.ml
+  File "c22.ml", line 1, characters 41-47:
+  1 | let _ = [%shader.fragment {| float f() { return vec3(1.0, 2.0, 3.0); } void { } |}];;
+                                               ^^^^^^
+  Error: shader: return type mismatch: expected float, got vec3
+  [2]
+
+return; is only valid in void helpers.
+
+  $ cat > c23.ml <<'EOF'
+  > let _ = [%shader.fragment {| float f() { return; } void { } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c23.ml
+  File "c23.ml", line 1, characters 41-47:
+  1 | let _ = [%shader.fragment {| float f() { return; } void { } |}];;
+                                               ^^^^^^
+  Error: shader: return; is only valid in a void helper
+  [2]
+
+return is only valid inside helper bodies.
+
+  $ cat > c24.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { return; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c24.ml
+  File "c24.ml", line 1, characters 36-42:
+  1 | let _ = [%shader.fragment {| void { return; } |}];;
+                                          ^^^^^^
+  Error: shader: return is only valid inside a helper function
+  [2]
+
+Helper parameters are immutable.
+
+  $ cat > c25.ml <<'EOF'
+  > let _ = [%shader.fragment {| void f(float x) { x = 1.0; } void { } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c25.ml
+  File "c25.ml", line 1, characters 47-48:
+  1 | let _ = [%shader.fragment {| void f(float x) { x = 1.0; } void { } |}];;
+                                                     ^
+  Error: shader: cannot assign to parameter "x"
+  [2]
+
+Duplicate helper names are rejected.
+
+  $ cat > c26.ml <<'EOF'
+  > let _ = [%shader.fragment {| float f() { return 1.0; } float f() { return 2.0; } void { } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c26.ml
+  File "c26.ml", line 1, characters 61-62:
+  1 | let _ = [%shader.fragment {| float f() { return 1.0; } float f() { return 2.0; } void { } |}];;
+                                                                   ^
+  Error: shader: duplicate function "f"
+  [2]
+
+Void helpers cannot be used as expressions.
+
+  $ cat > c27.ml <<'EOF'
+  > let _ = [%shader.fragment {| void f() { } void { float x = f(); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c27.ml
+  File "c27.ml", line 1, characters 59-60:
+  1 | let _ = [%shader.fragment {| void f() { } void { float x = f(); } |}];;
+                                                                 ^
+  Error: shader: f returns void; call it as a statement
+  [2]
+
+Statement-position calls must name a declared helper.
+
+  $ cat > c28.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { bogus(1.0); } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c28.ml
+  File "c28.ml", line 1, characters 36-41:
+  1 | let _ = [%shader.fragment {| void { bogus(1.0); } |}];;
+                                          ^^^^^
+  Error: shader: "bogus" is not a declared helper function
+  [2]

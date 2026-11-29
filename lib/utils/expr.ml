@@ -144,3 +144,9 @@ type _ t =
   | Texture2DShadow : sampler2d_shadow t * vec3 t -> float_s t
   | TextureCube : sampler_cube t * vec3 t -> vec4 t
   | TexelFetch2D : sampler2d t * ivec2 t * int_s t -> vec4 t
+  (* ---------------- User-defined function calls ---------------- *)
+  | Call : 'a Types.t * string * packed list -> 'a t
+
+(* Existential wrapper so heterogeneous argument lists can be stored in
+   [Call].  Built only through the typed façade. *)
+and packed = Pack : 'a t -> packed

@@ -154,9 +154,8 @@ To use the PPX in your own Dune project:
 
 Discovered while authoring the Fresnel multi-light scene (`web/scene.ml`):
 
-- **No helper functions:** Neither the PPX nor the builder eDSL exposes a `Fn`/function-definition mechanism, so shared sub-expressions (e.g. `normalize(N)`, half-vector `H`) must be bound to locals or inlined at each use site. (Tracked in the Phase 1 roadmap.)
+- **Helper functions cannot read stage inputs:** Varyings, attributes, fragment outputs, `frag_coord()`, and `gl_Position` are `main`-scope only; helpers must receive them as parameters. Uniforms, parameters, locals, and builtins are allowed inside helpers.
 - **No loops:** `for`/`while` are not supported in `[%shader.*]` bodies; repeated work must be unrolled or expressed with `step`/`smoothstep` math.
-- **Division is component-wise `vec / vec` only:** There is no `vec / scalar` or `scalar / vec`; multiply by the reciprocal scalar instead.
 - **Sampler types:** The PPX recognizes only `sampler2D`; `samplerCube`, `sampler3D`, and shadow samplers require the builder API.
 - **WGSL uniform packing:** `struct Uniforms` relies on natural WGSL member alignment (vec3 → 16-byte align/12-byte size, f32 → 4/4, mat4x4 → 16/64). Host code packing uniform buffers must replicate these offsets exactly — see `wgsl_member_layout` in `web/webgpu.ml`.
 
@@ -174,8 +173,8 @@ Discovered while authoring the Fresnel multi-light scene (`web/scene.ml`):
 - [x] **Headless WebGL2 + WebGPU Testbed:** Playwright verifies cube, lighting, and derivative scenes compile and produce angle-dependent pixels in both GLSL ES and WGSL.
 
 ### Phase 1: Complete Language Expressiveness
-- [ ] **User-Defined Helper Functions (`Fn`):** Reusable top-level functions with transitive dependency emission so complex lighting/tone-mapping logic stays modular.
-- [x] **PPX Local Bindings:** Type-first local declarations (`vec3 N = normalize(v_normal);`), reassignment, scoped shadowing, unary `-`/`!`, component-wise `vec * vec`/`vec / vec`, and the full comparison (`<`, `<=`, `>`, `>=`, `==`, `!=`) and logical (`&&`, `||`, `!`) operator set inside `[%shader.*]` bodies.
+- [x] **User-Defined Helper Functions (`Fn`):** Top-level `retType name(params) { ... }` / `void name(...) { ... }` definitions in `[%shader.*]` bodies with `return expr;`/`return;`, plus typed `Fn.def0`–`Fn.def4` (`_block`/`_void`) builders in the eDSL. Helpers are emitted before `main` (GLSL prototypes, WGSL/GLSL definitions) and may call each other and read uniforms.
+- [x] **PPX Ergonomics:** Local bindings (`vec3 N = ...;`), reassignment, scoped shadowing, unary `-`/`!`, component-wise `vec * vec`/`vec / vec`, `vec / scalar` and `scalar / vec`, vector splats (`vec3(s)`, `vec3(v2, f)`), and the full comparison (`<`, `<=`, `>`, `>=`, `==`, `!=`) and logical (`&&`, `||`, `!`) operator set inside `[%shader.*]` bodies.
 - [ ] **PPX Loops:** `for`/`while` loops inside `[%shader.*]` bodies.
 - [ ] **Additional Built-In Stage Inputs:** Expose `gl_VertexID`, `gl_InstanceID`, and `gl_FrontFacing`.
 - [ ] **Custom Structs & Fixed-Size Arrays:** User-defined record structs and `T[N]` arrays for multi-light loops and skeletal skinning.

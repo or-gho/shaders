@@ -3,7 +3,9 @@
 ## Overview
 The `shaders_of_ocaml.ppx` package implements a PPX rewriter that allows developers to write GLSL-like shader specifications inside OCaml string literals. It parses the syntax at build time, checks declarations, types, and identifier constraints, and expands the code into type-safe `Shaders_of_ocaml` builder expressions.
 
-Shader bodies support C-style type-first local declarations (`vec3 N = normalize(v);`), reassignment of locals, unary `-`/`!`, component-wise `vec * vec` / `vec / vec`, the full comparison set (`<`, `<=`, `>`, `>=`, `==`, `!=`), and boolean combinators (`&&`, `||`, `!`). Duplicate local names in the same scope are rejected at compile time.
+Shader bodies support C-style type-first local declarations (`vec3 N = normalize(v);`), reassignment of locals, unary `-`/`!`, component-wise `vec * vec` / `vec / vec`, `vec / scalar` and `scalar / vec`, vector splats (`vec3(s)`, `vec3(v2, f)`), the full comparison set (`<`, `<=`, `>`, `>=`, `==`, `!=`), and boolean combinators (`&&`, `||`, `!`). Duplicate local names in the same scope are rejected at compile time.
+
+Top-level helper functions may be defined before the `void { ... }` body: `retType name(params) { ... }` for value-returning helpers and `void name(...) { ... }` for statement-only helpers. Helpers support `return expr;` and early `return;`, may call each other (including forward references) and read uniforms, but cannot read varyings, attributes, fragment outputs, `frag_coord()`, or `gl_Position` — pass those as parameters instead. Params are scoped to the helper body and shadowed locals are scoped to nested blocks.
 
 ## Interface
 - `[%shader.vertex {| ... |}]`: Syntactic extension point that parses vertex shader declarations (attributes, uniforms, varyings) and body statements, emitting code that constructs a `vertex_stage shader`.

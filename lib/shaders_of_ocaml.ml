@@ -31,6 +31,9 @@ type 'a expr = 'a Expr.t
 type 'a var = 'a Stmt.ref_
 type 'stage stmt = 'stage Stmt.stmt
 type 'stage block = 'stage stmt list
+type any_typ = Types.any_typ
+
+let any ty = Types.Any ty
 
 type backend = Transpile.backend =
   | GLSL
@@ -235,23 +238,34 @@ module E = struct
   let vec2 x y = Expr.Vec2_of_ff (x, y)
   let vec3 x y z = Expr.Vec3_of_fff (x, y, z)
   let vec4 x y z w = Expr.Vec4_of_ffff (x, y, z, w)
+  let vec2_splat x = Expr.Vec2_of_f x
+  let vec3_splat x = Expr.Vec3_of_f x
+  let vec4_splat x = Expr.Vec4_of_f x
+  let vec3_of_v2 v f = Expr.Vec3_of_v2_f (v, f)
+  let vec4_of_v2 v f g = Expr.Vec4_of_v2_ff (v, f, g)
   let vec4_of_vec3 v w = Expr.Vec4_of_v3_f (v, w)
   let add_v2 a b = Expr.V2add (a, b)
   let sub_v2 a b = Expr.V2sub (a, b)
   let mul_v2 a b = Expr.V2mul (a, b)
   let div_v2 a b = Expr.V2div (a, b)
+  let divs_v2 v s = Expr.V2div (v, Expr.Vec2_of_f s)
+  let sdiv_v2 s v = Expr.V2div (Expr.Vec2_of_f s, v)
   let scale_v2 s v = Expr.V2scale (s, v)
   let neg_v2 v = Expr.V2neg v
   let add_v3 a b = Expr.V3add (a, b)
   let sub_v3 a b = Expr.V3sub (a, b)
   let mul_v3 a b = Expr.V3mul (a, b)
   let div_v3 a b = Expr.V3div (a, b)
+  let divs_v3 v s = Expr.V3div (v, Expr.Vec3_of_f s)
+  let sdiv_v3 s v = Expr.V3div (Expr.Vec3_of_f s, v)
   let scale_v3 s v = Expr.V3scale (s, v)
   let neg_v3 v = Expr.V3neg v
   let add_v4 a b = Expr.V4add (a, b)
   let sub_v4 a b = Expr.V4sub (a, b)
   let mul_v4 a b = Expr.V4mul (a, b)
   let div_v4 a b = Expr.V4div (a, b)
+  let divs_v4 v s = Expr.V4div (v, Expr.Vec4_of_f s)
+  let sdiv_v4 s v = Expr.V4div (Expr.Vec4_of_f s, v)
   let scale_v4 s v = Expr.V4scale (s, v)
   let neg_v4 v = Expr.V4neg v
   let v2x v = Expr.V2x v
@@ -294,6 +308,12 @@ module E = struct
   let texture2d s uv = Expr.Texture2D (s, uv)
   let texture2d_lod s uv lod = Expr.Texture2D_lod (s, uv, lod)
   let texture_cube s dir = Expr.TextureCube (s, dir)
+
+  type packed_expr = Expr.packed
+
+  let pack x = Expr.Pack x
+  let call ty name args = Expr.Call (ty, name, args)
+  let param ty name = Expr.Var (ty, name)
 end
 
 (* ---- Statements ---- *)
@@ -315,6 +335,192 @@ module S = struct
   let continue_ = Stmt.Continue
   let discard = Stmt.Discard
   let eval e = Stmt.Expr_stmt e
+  let return_ e = Stmt.Return e
+  let return_unit = Stmt.Return_unit
+
+  let fn_def name params ret body =
+    Stmt.Fn_def { Stmt.fd_name = name; fd_params = params; fd_ret = ret; fd_body = body }
+  ;;
+
+  let fcall name args = Stmt.Fn_apply (name, args)
+end
+
+(* ---- User-defined shader functions ---- *)
+module Fn = struct
+  let param i = "_p" ^ string_of_int i
+
+  let decl name params ret body =
+    Stmt.Fn_def { Stmt.fd_name = name; fd_params = params; fd_ret = ret; fd_body = body }
+  ;;
+
+  let call_expr rty name args = Expr.Call (rty, name, args)
+  let call_stmt name args = Stmt.Fn_apply (name, args)
+
+  let def0 name rty body k =
+    let d = decl name [] (Some (Types.Any rty)) [ Stmt.Return body ] in
+    d :: k (fun () -> call_expr rty name [])
+  ;;
+
+  let def0_block name rty body k =
+    let d = decl name [] (Some (Types.Any rty)) (body ()) in
+    d :: k (fun () -> call_expr rty name [])
+  ;;
+
+  let def0_void name body k =
+    let d = decl name [] None (body ()) in
+    d :: k (fun () -> call_stmt name [])
+  ;;
+
+  let def1 name pty rty body k =
+    let p = Expr.Var (pty, param 0) in
+    let d =
+      decl name [ Types.Any pty, param 0 ] (Some (Types.Any rty)) [ Stmt.Return (body p) ]
+    in
+    d :: k (fun x -> call_expr rty name [ Expr.Pack x ])
+  ;;
+
+  let def1_block name pty rty body k =
+    let p = Expr.Var (pty, param 0) in
+    let d = decl name [ Types.Any pty, param 0 ] (Some (Types.Any rty)) (body p) in
+    d :: k (fun x -> call_expr rty name [ Expr.Pack x ])
+  ;;
+
+  let def1_void name pty body k =
+    let p = Expr.Var (pty, param 0) in
+    let d = decl name [ Types.Any pty, param 0 ] None (body p) in
+    d :: k (fun x -> call_stmt name [ Expr.Pack x ])
+  ;;
+
+  let def2 name pty qty rty body k =
+    let p = Expr.Var (pty, param 0)
+    and q = Expr.Var (qty, param 1) in
+    let d =
+      decl
+        name
+        [ Types.Any pty, param 0; Types.Any qty, param 1 ]
+        (Some (Types.Any rty))
+        [ Stmt.Return (body p q) ]
+    in
+    d :: k (fun x y -> call_expr rty name [ Expr.Pack x; Expr.Pack y ])
+  ;;
+
+  let def2_block name pty qty rty body k =
+    let p = Expr.Var (pty, param 0)
+    and q = Expr.Var (qty, param 1) in
+    let d =
+      decl
+        name
+        [ Types.Any pty, param 0; Types.Any qty, param 1 ]
+        (Some (Types.Any rty))
+        (body p q)
+    in
+    d :: k (fun x y -> call_expr rty name [ Expr.Pack x; Expr.Pack y ])
+  ;;
+
+  let def2_void name pty qty body k =
+    let p = Expr.Var (pty, param 0)
+    and q = Expr.Var (qty, param 1) in
+    let d =
+      decl name [ Types.Any pty, param 0; Types.Any qty, param 1 ] None (body p q)
+    in
+    d :: k (fun x y -> call_stmt name [ Expr.Pack x; Expr.Pack y ])
+  ;;
+
+  let def3 name pty qty sty rty body k =
+    let p = Expr.Var (pty, param 0)
+    and q = Expr.Var (qty, param 1)
+    and s = Expr.Var (sty, param 2) in
+    let d =
+      decl
+        name
+        [ Types.Any pty, param 0; Types.Any qty, param 1; Types.Any sty, param 2 ]
+        (Some (Types.Any rty))
+        [ Stmt.Return (body p q s) ]
+    in
+    d :: k (fun x y z -> call_expr rty name [ Expr.Pack x; Expr.Pack y; Expr.Pack z ])
+  ;;
+
+  let def3_block name pty qty sty rty body k =
+    let p = Expr.Var (pty, param 0)
+    and q = Expr.Var (qty, param 1)
+    and s = Expr.Var (sty, param 2) in
+    let d =
+      decl
+        name
+        [ Types.Any pty, param 0; Types.Any qty, param 1; Types.Any sty, param 2 ]
+        (Some (Types.Any rty))
+        (body p q s)
+    in
+    d :: k (fun x y z -> call_expr rty name [ Expr.Pack x; Expr.Pack y; Expr.Pack z ])
+  ;;
+
+  let def3_void name pty qty sty body k =
+    let p = Expr.Var (pty, param 0)
+    and q = Expr.Var (qty, param 1)
+    and s = Expr.Var (sty, param 2) in
+    let d =
+      decl
+        name
+        [ Types.Any pty, param 0; Types.Any qty, param 1; Types.Any sty, param 2 ]
+        None
+        (body p q s)
+    in
+    d :: k (fun x y z -> call_stmt name [ Expr.Pack x; Expr.Pack y; Expr.Pack z ])
+  ;;
+
+  let def4 name aty bty cty dty rty body k =
+    let a = Expr.Var (aty, param 0)
+    and b = Expr.Var (bty, param 1)
+    and c = Expr.Var (cty, param 2)
+    and d = Expr.Var (dty, param 3) in
+    let params =
+      [ Types.Any aty, param 0
+      ; Types.Any bty, param 1
+      ; Types.Any cty, param 2
+      ; Types.Any dty, param 3
+      ]
+    in
+    let dcl = decl name params (Some (Types.Any rty)) [ Stmt.Return (body a b c d) ] in
+    dcl
+    :: k (fun w x y z ->
+      call_expr rty name [ Expr.Pack w; Expr.Pack x; Expr.Pack y; Expr.Pack z ])
+  ;;
+
+  let def4_block name aty bty cty dty rty body k =
+    let a = Expr.Var (aty, param 0)
+    and b = Expr.Var (bty, param 1)
+    and c = Expr.Var (cty, param 2)
+    and d = Expr.Var (dty, param 3) in
+    let params =
+      [ Types.Any aty, param 0
+      ; Types.Any bty, param 1
+      ; Types.Any cty, param 2
+      ; Types.Any dty, param 3
+      ]
+    in
+    let dcl = decl name params (Some (Types.Any rty)) (body a b c d) in
+    dcl
+    :: k (fun w x y z ->
+      call_expr rty name [ Expr.Pack w; Expr.Pack x; Expr.Pack y; Expr.Pack z ])
+  ;;
+
+  let def4_void name aty bty cty dty body k =
+    let a = Expr.Var (aty, param 0)
+    and b = Expr.Var (bty, param 1)
+    and c = Expr.Var (cty, param 2)
+    and d = Expr.Var (dty, param 3) in
+    let params =
+      [ Types.Any aty, param 0
+      ; Types.Any bty, param 1
+      ; Types.Any cty, param 2
+      ; Types.Any dty, param 3
+      ]
+    in
+    let dcl = decl name params None (body a b c d) in
+    dcl
+    :: k (fun w x y z ->
+      call_stmt name [ Expr.Pack w; Expr.Pack x; Expr.Pack y; Expr.Pack z ])
+  ;;
 end
 
 (* ---- Stages ---- *)

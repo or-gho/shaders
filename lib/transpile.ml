@@ -38,6 +38,13 @@ let paren ~prec ~min_prec s = if prec < min_prec then "(" ^ s ^ ")" else s
 let unary_minus_guard s = if String.length s > 0 && s.[0] = '-' then " " ^ s else s
 let filter_varys varys = List.filter (fun (_, name) -> name <> "gl_Position") varys
 
+(* User-defined helpers are emitted as [_fn_<name>] so they cannot collide
+   with GLSL/WGSL builtins or user declarations. *)
+let fn_name name = "_fn_" ^ name
+
+(* [Expr.packed] is existential; consumers match [Expr.Pack] inline and
+   feed the inner expression to a GADT-polymorphic function. *)
+
 (* ================================================================== *)
 (* GLSL backend                                                        *)
 (* ================================================================== *)
@@ -240,6 +247,17 @@ module Glsl = struct
     | Expr.TextureCube (s, d) -> "texture(" ^ go p_low s ^ ", " ^ go p_low d ^ ")"
     | Expr.TexelFetch2D (s, c, l) ->
       "texelFetch(" ^ go p_low s ^ ", " ^ go p_low c ^ ", " ^ go p_low l ^ ")"
+    | Expr.Call (_, name, args) ->
+      fn_name name
+      ^ "("
+      ^ String.concat
+          ", "
+          (List.map
+             (fun a ->
+                match a with
+                | Expr.Pack e -> go p_low e)
+             args)
+      ^ ")"
   ;;
 
   let rec stmt : type a. indent:int -> a Stmt.stmt -> string =
@@ -312,6 +330,66 @@ module Glsl = struct
     | Stmt.Discard -> p1 ^ "discard;\n"
     | Stmt.Block body -> p1 ^ "{\n" ^ seq (indent + 2) body ^ p1 ^ "}\n"
     | Stmt.Return e -> p1 ^ "return " ^ expr e ^ ";\n"
+    | Stmt.Return_unit -> p1 ^ "return;\n"
+    | Stmt.Fn_apply (name, args) ->
+      p1
+      ^ fn_name name
+      ^ "("
+      ^ String.concat
+          ", "
+          (List.map
+             (fun a ->
+                match a with
+                | Expr.Pack e -> expr e)
+             args)
+      ^ ");\n"
+    | Stmt.Fn_def _ -> invalid_arg "transpile: function definitions must be top-level"
+  ;;
+
+  let split_fns body =
+    let fns, rest =
+      List.partition
+        (fun s ->
+           match s with
+           | Stmt.Fn_def _ -> true
+           | _ -> false)
+        body
+    in
+    ( List.map
+        (fun s ->
+           match s with
+           | Stmt.Fn_def d -> d
+           | _ -> assert false)
+        fns
+    , rest )
+  ;;
+
+  let ret_ty_name = function
+    | None -> "void"
+    | Some (Any ty) -> Types.glsl_name ty
+  ;;
+
+  let fn_signature fd =
+    let params =
+      String.concat
+        ", "
+        (List.map (fun (Any ty, n) -> Types.glsl_name ty ^ " " ^ n) fd.Stmt.fd_params)
+    in
+    ret_ty_name fd.Stmt.fd_ret ^ " " ^ fn_name fd.Stmt.fd_name ^ "(" ^ params ^ ")"
+  ;;
+
+  (* Prototypes first so helpers may call each other regardless of
+     definition order (GLSL has no forward references). *)
+  let emit_fn_defs b fns =
+    List.iter
+      (fun fd -> Printf.ksprintf (Buffer.add_string b) "%s;\n" (fn_signature fd))
+      fns;
+    List.iter
+      (fun fd ->
+         Printf.ksprintf (Buffer.add_string b) "%s {\n" (fn_signature fd);
+         List.iter (fun s -> Buffer.add_string b (stmt ~indent:2 s)) fd.Stmt.fd_body;
+         Buffer.add_string b "}\n")
+      fns
   ;;
 
   (* ----- emit whole vertex shader ----- *)
@@ -349,8 +427,10 @@ module Glsl = struct
     List.iter
       (fun (Any typ, name) -> addf "out %s %s;\n" (Types.glsl_name typ) name)
       (filter_varys sh.varys);
+    let fns, body = split_fns sh.body in
+    emit_fn_defs b fns;
     addf "\nvoid main() {\n";
-    List.iter (fun s -> Buffer.add_string b (stmt ~indent:2 s)) sh.body;
+    List.iter (fun s -> Buffer.add_string b (stmt ~indent:2 s)) body;
     addf "}\n";
     Buffer.contents b
   ;;
@@ -372,8 +452,10 @@ module Glsl = struct
       (fun i (Any typ, name) ->
          addf "layout(location = %d) out %s %s;\n" i (Types.glsl_name typ) name)
       sh.outs;
+    let fns, body = split_fns sh.body in
+    emit_fn_defs b fns;
     addf "\nvoid main() {\n";
-    List.iter (fun s -> Buffer.add_string b (stmt ~indent:2 s)) sh.body;
+    List.iter (fun s -> Buffer.add_string b (stmt ~indent:2 s)) body;
     addf "}\n";
     Buffer.contents b
   ;;
@@ -522,8 +604,7 @@ module Wgsl = struct
     | Expr.Vec3_of_v2_f (a, b) -> uses_inverse_expr a || uses_inverse_expr b
     | Expr.V2scale (a, b) -> uses_inverse_expr a || uses_inverse_expr b
     | Expr.Dot_v2 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.V2add (a, b) | Expr.V2sub (a, b) | Expr.V2mul (a, b)
-    | Expr.V2div (a, b) ->
+    | Expr.V2add (a, b) | Expr.V2sub (a, b) | Expr.V2mul (a, b) | Expr.V2div (a, b) ->
       uses_inverse_expr a || uses_inverse_expr b
     | Expr.Vec4_of_v3_f (a, b) -> uses_inverse_expr a || uses_inverse_expr b
     | Expr.V3scale (a, b) -> uses_inverse_expr a || uses_inverse_expr b
@@ -531,13 +612,11 @@ module Wgsl = struct
     | Expr.Cross_v3 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
     | Expr.Distance_v3 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
     | Expr.Reflect_v3 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.V3add (a, b) | Expr.V3sub (a, b) | Expr.V3mul (a, b)
-    | Expr.V3div (a, b) ->
+    | Expr.V3add (a, b) | Expr.V3sub (a, b) | Expr.V3mul (a, b) | Expr.V3div (a, b) ->
       uses_inverse_expr a || uses_inverse_expr b
     | Expr.V4scale (a, b) -> uses_inverse_expr a || uses_inverse_expr b
     | Expr.Dot_v4 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
-    | Expr.V4add (a, b) | Expr.V4sub (a, b) | Expr.V4mul (a, b)
-    | Expr.V4div (a, b) ->
+    | Expr.V4add (a, b) | Expr.V4sub (a, b) | Expr.V4mul (a, b) | Expr.V4div (a, b) ->
       uses_inverse_expr a || uses_inverse_expr b
     | Expr.Mat2_mul_vec2 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
     | Expr.Mat3_mul_vec3 (a, b) -> uses_inverse_expr a || uses_inverse_expr b
@@ -566,6 +645,12 @@ module Wgsl = struct
       || uses_inverse_expr b
       || uses_inverse_expr c
       || uses_inverse_expr d
+    | Expr.Call (_, _, args) ->
+      List.exists
+        (fun a ->
+           match a with
+           | Expr.Pack e -> uses_inverse_expr e)
+        args
   ;;
 
   let rec uses_inverse_stmt : type a. a Stmt.stmt -> bool = function
@@ -594,7 +679,14 @@ module Wgsl = struct
         | None -> false
         | Some b -> List.exists uses_inverse_stmt b)
     | Stmt.Block body -> List.exists uses_inverse_stmt body
-    | Stmt.Break | Stmt.Continue | Stmt.Discard -> false
+    | Stmt.Fn_def d -> List.exists uses_inverse_stmt d.Stmt.fd_body
+    | Stmt.Fn_apply (_, args) ->
+      List.exists
+        (fun a ->
+           match a with
+           | Expr.Pack e -> uses_inverse_expr e)
+        args
+    | Stmt.Break | Stmt.Continue | Stmt.Discard | Stmt.Return_unit -> false
   ;;
 
   let mat4_inverse_helper =
@@ -850,6 +942,17 @@ module Wgsl = struct
       "textureSample(" ^ go0 s ^ ", " ^ sampler_name s ^ ", " ^ go0 d ^ ")"
     | Expr.TexelFetch2D (s, c, l) ->
       "textureLoad(" ^ go0 s ^ ", " ^ go0 c ^ ", " ^ go0 l ^ ")"
+    | Expr.Call (_, name, args) ->
+      fn_name name
+      ^ "("
+      ^ String.concat
+          ", "
+          (List.map
+             (fun a ->
+                match a with
+                | Expr.Pack e -> go0 e)
+             args)
+      ^ ")"
   ;;
 
   let rec stmt : type a. indent:int -> scope -> a Stmt.stmt -> string =
@@ -930,6 +1033,63 @@ module Wgsl = struct
     | Stmt.Discard -> p1 ^ "discard;\n"
     | Stmt.Block body -> p1 ^ "{\n" ^ seq (indent + 2) body ^ p1 ^ "}\n"
     | Stmt.Return e -> p1 ^ "return " ^ expr scope e ^ ";\n"
+    | Stmt.Return_unit -> p1 ^ "return;\n"
+    | Stmt.Fn_apply (name, args) ->
+      p1
+      ^ fn_name name
+      ^ "("
+      ^ String.concat
+          ", "
+          (List.map
+             (fun a ->
+                match a with
+                | Expr.Pack e -> expr scope e)
+             args)
+      ^ ");\n"
+    | Stmt.Fn_def _ -> invalid_arg "transpile: function definitions must be top-level"
+  ;;
+
+  let split_fns body =
+    let fns, rest =
+      List.partition
+        (fun s ->
+           match s with
+           | Stmt.Fn_def _ -> true
+           | _ -> false)
+        body
+    in
+    ( List.map
+        (fun s ->
+           match s with
+           | Stmt.Fn_def d -> d
+           | _ -> assert false)
+        fns
+    , rest )
+  ;;
+
+  let emit_fn_defs b scope fns =
+    List.iter
+      (fun fd ->
+         let params =
+           String.concat
+             ", "
+             (List.map
+                (fun (Any ty, n) -> n ^ ": " ^ Types.wgsl_name ty)
+                fd.Stmt.fd_params)
+         in
+         let name = fn_name fd.Stmt.fd_name in
+         (match fd.Stmt.fd_ret with
+          | None -> Printf.ksprintf (Buffer.add_string b) "fn %s(%s) {\n" name params
+          | Some (Any ty) ->
+            Printf.ksprintf
+              (Buffer.add_string b)
+              "fn %s(%s) -> %s {\n"
+              name
+              params
+              (Types.wgsl_name ty));
+         List.iter (fun s -> Buffer.add_string b (stmt ~indent:2 scope s)) fd.Stmt.fd_body;
+         Buffer.add_string b "}\n")
+      fns
   ;;
 
   (* ----- helpers to emit struct and resource definitions ----- *)
@@ -1044,10 +1204,6 @@ module Wgsl = struct
     Buffer.add_string b (emit_vertex_output_struct varys_no_pos);
     let data_unif_names, bool_unif_names = emit_uniforms b ~group:0 sh.unifs in
     if List.exists uses_inverse_stmt sh.body then Buffer.add_string b mat4_inverse_helper;
-    if sh.attrs <> []
-    then addf "@vertex\nfn main(input: VertexInput) -> VertexOutput {\n"
-    else addf "@vertex\nfn main() -> VertexOutput {\n";
-    addf "  var output: VertexOutput;\n";
     let scope =
       { attrs = List.map snd sh.attrs
       ; unifs = data_unif_names
@@ -1057,7 +1213,13 @@ module Wgsl = struct
       ; is_vertex = true
       }
     in
-    List.iter (fun s -> Buffer.add_string b (stmt ~indent:2 scope s)) sh.body;
+    let fns, body = split_fns sh.body in
+    emit_fn_defs b scope fns;
+    if sh.attrs <> []
+    then addf "@vertex\nfn main(input: VertexInput) -> VertexOutput {\n"
+    else addf "@vertex\nfn main() -> VertexOutput {\n";
+    addf "  var output: VertexOutput;\n";
+    List.iter (fun s -> Buffer.add_string b (stmt ~indent:2 scope s)) body;
     addf "  return output;\n}\n";
     Buffer.contents b
   ;;
@@ -1074,8 +1236,6 @@ module Wgsl = struct
     if List.exists uses_inverse_stmt sh.body then Buffer.add_string b mat4_inverse_helper;
     let params = "input: FragmentInput" in
     let ret = if sh.outs <> [] then " -> FragmentOutput" else "" in
-    addf "@fragment\nfn main(%s)%s {\n" params ret;
-    if sh.outs <> [] then addf "  var output: FragmentOutput;\n";
     let scope =
       { attrs = []
       ; unifs = data_unif_names
@@ -1085,7 +1245,11 @@ module Wgsl = struct
       ; is_vertex = false
       }
     in
-    List.iter (fun s -> Buffer.add_string b (stmt ~indent:2 scope s)) sh.body;
+    let fns, body = split_fns sh.body in
+    emit_fn_defs b scope fns;
+    addf "@fragment\nfn main(%s)%s {\n" params ret;
+    if sh.outs <> [] then addf "  var output: FragmentOutput;\n";
+    List.iter (fun s -> Buffer.add_string b (stmt ~indent:2 scope s)) body;
     if sh.outs <> [] then addf "  return output;\n";
     addf "}\n";
     Buffer.contents b

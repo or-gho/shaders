@@ -43,6 +43,16 @@ type stmt =
   | SLocal of Location.t * ty * string * expr
   | SIf of Location.t * expr * stmt list * stmt list
   | SDiscard of Location.t
+  | SReturn of Location.t * expr option
+  | SCallStmt of Location.t * string * expr list
+
+type fndef =
+  { f_name : string
+  ; f_loc : Location.t
+  ; f_params : (ty * string * Location.t) list
+  ; f_ret : ty option
+  ; f_body : stmt list
+  }
 
 type decl_kind =
   | DAttribute
@@ -60,6 +70,7 @@ type decl =
 type payload =
   { s_kind : [ `Vertex | `Fragment ]
   ; s_decls : decl list
+  ; s_fns : fndef list
   ; s_body : stmt list
   ; s_loc : Location.t
   }
@@ -95,10 +106,29 @@ let ty_of_name loc = function
 ;;
 
 let is_type_name s =
-  List.mem s
-    [ "float"; "int"; "uint"; "bool"; "vec2"; "vec3"; "vec4"; "ivec2"
-    ; "ivec3"; "ivec4"; "uvec2"; "uvec3"; "uvec4"; "bvec2"; "bvec3"
-    ; "bvec4"; "mat2"; "mat3"; "mat4"; "sampler2D" ]
+  List.mem
+    s
+    [ "float"
+    ; "int"
+    ; "uint"
+    ; "bool"
+    ; "vec2"
+    ; "vec3"
+    ; "vec4"
+    ; "ivec2"
+    ; "ivec3"
+    ; "ivec4"
+    ; "uvec2"
+    ; "uvec3"
+    ; "uvec4"
+    ; "bvec2"
+    ; "bvec3"
+    ; "bvec4"
+    ; "mat2"
+    ; "mat3"
+    ; "mat4"
+    ; "sampler2D"
+    ]
 ;;
 
 (* Path into the Shaders_of_ocaml façade *)
@@ -123,6 +153,29 @@ let types_path = function
   | Mat3 -> "Ty.mat3"
   | Mat4 -> "Ty.mat4"
   | Sampler2d -> "Ty.sampler2d"
+;;
+
+let ty_name = function
+  | Float -> "float"
+  | Int -> "int"
+  | UInt -> "uint"
+  | Bool -> "bool"
+  | Vec2 -> "vec2"
+  | Vec3 -> "vec3"
+  | Vec4 -> "vec4"
+  | IVec2 -> "ivec2"
+  | IVec3 -> "ivec3"
+  | IVec4 -> "ivec4"
+  | UVec2 -> "uvec2"
+  | UVec3 -> "uvec3"
+  | UVec4 -> "uvec4"
+  | BVec2 -> "bvec2"
+  | BVec3 -> "bvec3"
+  | BVec4 -> "bvec4"
+  | Mat2 -> "mat2"
+  | Mat3 -> "mat3"
+  | Mat4 -> "mat4"
+  | Sampler2d -> "sampler2D"
 ;;
 
 (* ------------------------------------------------------------------ *)
@@ -568,6 +621,16 @@ and parse_stmt st =
     ignore (next st);
     expect st TSemi ";";
     SDiscard loc
+  | { tok = TIdent "return"; loc } ->
+    ignore (next st);
+    (match peek st with
+     | { tok = TSemi; _ } ->
+       ignore (next st);
+       SReturn (loc, None)
+     | _ ->
+       let e = parse_expr st in
+       expect st TSemi ";";
+       SReturn (loc, Some e))
   | { tok = TIdent s; _ } when is_type_name s ->
     (match peek2 st with
      | { tok = TIdent _; _ } ->
@@ -579,6 +642,15 @@ and parse_stmt st =
        expect st TSemi ";";
        SLocal (name_loc, d_ty, name, e)
      | _ -> parse_assign st)
+  | { tok = TIdent name; loc } ->
+    (match peek2 st with
+     | { tok = TLParen; _ } ->
+       ignore (next st);
+       ignore (next st);
+       let args = parse_args st in
+       expect st TSemi ";";
+       SCallStmt (loc, name, args)
+     | _ -> parse_assign st)
   | _ -> parse_assign st
 
 and parse_assign st =
@@ -587,6 +659,39 @@ and parse_assign st =
   let e = parse_expr st in
   expect st TSemi ";";
   SAssign (loc, name, e)
+
+and parse_params st =
+  expect st TLParen "(";
+  let rec loop acc =
+    match peek st with
+    | { tok = TRParen; _ } ->
+      ignore (next st);
+      List.rev acc
+    | _ ->
+      let p_ty = parse_ty st in
+      let p_name, p_loc = parse_ident st in
+      (match peek st with
+       | { tok = TComma; _ } ->
+         ignore (next st);
+         loop ((p_ty, p_name, p_loc) :: acc)
+       | { tok = TRParen; _ } ->
+         ignore (next st);
+         List.rev ((p_ty, p_name, p_loc) :: acc)
+       | { loc } -> raise_err loc "shader: expected ',' or ')'")
+  in
+  loop []
+
+and parse_fndef st =
+  let f_ret =
+    match next st with
+    | { tok = TIdent "void"; _ } -> None
+    | { tok = TIdent s; loc } -> Some (ty_of_name loc s)
+    | { loc } -> raise_err loc "shader: expected a return type"
+  in
+  let f_name, f_loc = parse_ident st in
+  let f_params = parse_params st in
+  let f_body = parse_block st in
+  { f_name; f_loc; f_params; f_ret; f_body }
 ;;
 
 let parse_payload kind loc s =
@@ -605,6 +710,16 @@ let parse_payload kind loc s =
     | _ -> ()
   in
   decls_loop ();
+  let rec fns_loop acc =
+    match peek st with
+    | { tok = TIdent "void"; _ } ->
+      (match peek2 st with
+       | { tok = TIdent _; _ } -> fns_loop (parse_fndef st :: acc)
+       | _ -> acc)
+    | { tok = TIdent s; _ } when is_type_name s -> fns_loop (parse_fndef st :: acc)
+    | _ -> acc
+  in
+  let fns = List.rev (fns_loop []) in
   expect st (TIdent "void") "void";
   let body = parse_block st in
   expect st TEOF "end of payload";
@@ -626,7 +741,7 @@ let parse_payload kind loc s =
     then { d_kind = DOutput; d_name = "frag_color"; d_ty = Vec4; d_loc = loc } :: decls
     else decls
   in
-  { s_kind = kind; s_decls = decls; s_body = body; s_loc = loc }
+  { s_kind = kind; s_decls = decls; s_fns = fns; s_body = body; s_loc = loc }
 ;;
 
 (* ------------------------------------------------------------------ *)
@@ -727,8 +842,13 @@ let fn_for_call _loc name arg_tys =
   match name, arg_tys with
   | "frag_coord", [] -> Some "E.frag_coord"
   | "vec2", [ Float; Float ] -> Some "E.vec2"
+  | "vec2", [ Float ] -> Some "E.vec2_splat"
   | "vec3", [ Float; Float; Float ] -> Some "E.vec3"
+  | "vec3", [ Float ] -> Some "E.vec3_splat"
+  | "vec3", [ Vec2; Float ] -> Some "E.vec3_of_v2"
   | "vec4", [ Float; Float; Float; Float ] -> Some "E.vec4"
+  | "vec4", [ Float ] -> Some "E.vec4_splat"
+  | "vec4", [ Vec2; Float; Float ] -> Some "E.vec4_of_v2"
   | "vec4", [ Vec3; Float ] -> Some "E.vec4_of_vec3"
   | "abs", [ Float ] -> Some "E.abs_f"
   | "floor", [ Float ] -> Some "E.floor_f"
@@ -758,18 +878,85 @@ let fn_for_call _loc name arg_tys =
   | _ -> None
 ;;
 
-(* A local binding: user name, shader type, and the OCaml identifier bound
-   to its 'a var handle by the enclosing S.let_ continuation. *)
-type local = string * ty * string
+(* A local binding: user name, shader type, and either the OCaml handle
+   bound by the enclosing S.let_ continuation (LLocal) or the generated
+   shader-side parameter name (LParam). *)
+type local =
+  | LLocal of string * ty * string
+  | LParam of string * ty * string
 
 let find_local locals name =
-  List.find_opt (fun (n, _, _) -> n = name) locals
+  List.find_opt
+    (fun l ->
+       match l with
+       | LLocal (n, _, _) | LParam (n, _, _) -> n = name)
+    locals
+;;
+
+type fn_info =
+  { fi_params : (ty * string) list
+  ; fi_ret : ty option
+  ; fi_loc : Location.t
+  }
+
+let build_fn_table (p : payload) =
+  let tbl = Hashtbl.create 8 in
+  List.iter
+    (fun f ->
+       if not (name_ok f.f_name)
+       then raise_err f.f_loc "shader: %S is not a valid function name" f.f_name;
+       if
+         String.starts_with ~prefix:"gl_" f.f_name
+         || String.starts_with ~prefix:"__" f.f_name
+       then raise_err f.f_loc "shader: %S is reserved" f.f_name;
+       if is_type_name f.f_name
+       then raise_err f.f_loc "shader: %S is a type name" f.f_name;
+       if Hashtbl.mem tbl f.f_name
+       then raise_err f.f_loc "shader: duplicate function %S" f.f_name;
+       let param_names = List.map (fun (_, n, _) -> n) f.f_params in
+       if List.length param_names <> List.length (List.sort_uniq compare param_names)
+       then raise_err f.f_loc "shader: duplicate parameter name in %S" f.f_name;
+       List.iter
+         (fun (pt, pn, ploc) ->
+            if not (name_ok pn)
+            then raise_err ploc "shader: %S is not a valid parameter name" pn;
+            if
+              String.starts_with ~prefix:"gl_" pn
+              || String.starts_with ~prefix:"__" pn
+              || (String.length pn >= 2
+                  && String.sub pn 0 2 = "_p"
+                  && String.for_all
+                       (fun c -> c >= '0' && c <= '9')
+                       (String.sub pn 2 (String.length pn - 2)))
+            then raise_err ploc "shader: %S is reserved" pn;
+            if is_type_name pn then raise_err ploc "shader: %S is a type name" pn;
+            ignore pt)
+         f.f_params;
+       Hashtbl.add
+         tbl
+         f.f_name
+         { fi_params = List.map (fun (t, n, _) -> t, n) f.f_params
+         ; fi_ret = f.f_ret
+         ; fi_loc = f.f_loc
+         })
+    p.s_fns;
+  tbl
 ;;
 
 let result_ty_of_fn = function
-  | "E.vec2" -> Vec2
-  | "E.vec3" | "E.normalize3" | "E.cross3" | "E.reflect3" -> Vec3
-  | "E.vec4" | "E.vec4_of_vec3" | "E.mat4_mul_vec4" | "E.frag_coord"
+  | "E.vec2" | "E.vec2_splat" -> Vec2
+  | "E.vec3"
+  | "E.vec3_splat"
+  | "E.vec3_of_v2"
+  | "E.normalize3"
+  | "E.cross3"
+  | "E.reflect3" -> Vec3
+  | "E.vec4"
+  | "E.vec4_splat"
+  | "E.vec4_of_v2"
+  | "E.vec4_of_vec3"
+  | "E.mat4_mul_vec4"
+  | "E.frag_coord"
   | "E.texture2d" -> Vec4
   | "E.abs_f"
   | "E.floor_f"
@@ -804,11 +991,38 @@ let result_ty_of_fn = function
   | _ -> raise (Invalid_argument "unknown façade function")
 ;;
 
+let packed_args arg_exprs =
+  Ast_builder.Default.elist
+    ~loc:Location.none
+    (List.map (fun e -> e_apply (e_fun "E.pack") [ e ]) arg_exprs)
+;;
+
+let check_fn_app loc name fi arg_tys =
+  let n_params = List.length fi.fi_params in
+  let n_args = List.length arg_tys in
+  if n_args <> n_params
+  then raise_err loc "shader: %s expects %d argument(s), got %d" name n_params n_args;
+  List.iter2
+    (fun (pt, _) at ->
+       if pt <> at
+       then
+         raise_err
+           loc
+           "shader: %s: argument type mismatch: expected %s, got %s"
+           name
+           (ty_name pt)
+           (ty_name at))
+    fi.fi_params
+    arg_tys
+;;
+
 let rec type_expr
           ?(handles = Hashtbl.create 0)
           ?(position_handle = "gl_position")
           ~kind
           ~locals
+          ~fntbl
+          ~in_helper
           tbl
           (e : expr)
   : typed
@@ -819,10 +1033,26 @@ let rec type_expr
   | EBool b -> Bool, e_apply (e_fun "E.bool") [ e_bool b ]
   | EVar (loc, name) ->
     (match find_local locals name with
-     | Some (_, l_ty, handle) -> l_ty, e_var loc l_ty handle
+     | Some (LLocal (_, l_ty, handle)) -> l_ty, e_var loc l_ty handle
+     | Some (LParam (_, l_ty, pname)) ->
+       ( l_ty
+       , e_apply
+           (e_fun "E.param")
+           [ e_fun (types_path l_ty); Ast_builder.Default.estring ~loc pname ] )
      | None ->
        (match Hashtbl.find_opt tbl name with
         | Some { b_ty; b_kind } ->
+          if
+            in_helper
+            &&
+            match b_kind with
+            | DUniform -> false
+            | DAttribute | DVarying | DOutput -> true
+          then
+            raise_err
+              loc
+              "shader: %S cannot be read inside a helper function; pass it as a parameter"
+              name;
           let handle =
             if name = "gl_Position"
             then position_handle
@@ -844,18 +1074,41 @@ let rec type_expr
         | None -> raise_err loc "shader: unbound identifier %S" name))
   | ECall (loc, name, args) ->
     let typed_args =
-      List.map (type_expr ~handles ~position_handle ~kind ~locals tbl) args
+      List.map
+        (type_expr ~handles ~position_handle ~kind ~locals ~fntbl ~in_helper tbl)
+        args
     in
     let arg_tys = List.map fst typed_args in
     let arg_exprs = List.map snd typed_args in
-    (match fn_for_call loc name arg_tys with
-     | Some "E.frag_coord" ->
-       Vec4, e_apply (e_fun "E.frag_coord") [ Ast_builder.Default.eunit ~loc ]
-     | Some fn -> result_ty_of_fn fn, e_apply (e_fun fn) arg_exprs
-     | None -> raise_err loc "shader: unsupported call %s/%d" name (List.length arg_tys))
+    (match Hashtbl.find_opt fntbl name with
+     | Some fi ->
+       check_fn_app loc name fi arg_tys;
+       (match fi.fi_ret with
+        | None -> raise_err loc "shader: %s returns void; call it as a statement" name
+        | Some rt ->
+          ( rt
+          , e_apply
+              (e_fun "E.call")
+              [ e_fun (types_path rt)
+              ; Ast_builder.Default.estring ~loc name
+              ; packed_args arg_exprs
+              ] ))
+     | None ->
+       (match fn_for_call loc name arg_tys with
+        | Some "E.frag_coord" ->
+          if in_helper
+          then
+            raise_err
+              loc
+              "shader: frag_coord() cannot be used inside a helper function; pass it as \
+               a parameter";
+          Vec4, e_apply (e_fun "E.frag_coord") [ Ast_builder.Default.eunit ~loc ]
+        | Some fn -> result_ty_of_fn fn, e_apply (e_fun fn) arg_exprs
+        | None ->
+          raise_err loc "shader: unsupported call %s/%d" name (List.length arg_tys)))
   | ESwizzle (loc, value, field) ->
     let value_ty, value_expr =
-      type_expr ~handles ~position_handle ~kind ~locals tbl value
+      type_expr ~handles ~position_handle ~kind ~locals ~fntbl ~in_helper tbl value
     in
     let fn, result_ty =
       match field, value_ty with
@@ -882,7 +1135,9 @@ let rec type_expr
     in
     result_ty, expr
   | EUnary (loc, op, a) ->
-    let ta, ea = type_expr ~handles ~position_handle ~kind ~locals tbl a in
+    let ta, ea =
+      type_expr ~handles ~position_handle ~kind ~locals ~fntbl ~in_helper tbl a
+    in
     (match op, ta with
      | "-", Float -> Float, e_apply (e_fun "E.neg_f") [ ea ]
      | "-", Int -> Int, e_apply (e_fun "E.neg_i") [ ea ]
@@ -890,11 +1145,14 @@ let rec type_expr
      | "-", Vec3 -> Vec3, e_apply (e_fun "E.neg_v3") [ ea ]
      | "-", Vec4 -> Vec4, e_apply (e_fun "E.neg_v4") [ ea ]
      | "!", Bool -> Bool, e_apply (e_fun "E.not_") [ ea ]
-     | _ ->
-       raise_err loc "shader: unsupported unary operator %s on this type" op)
+     | _ -> raise_err loc "shader: unsupported unary operator %s on this type" op)
   | EBinop (loc, op, a, b) ->
-    let ta, ea = type_expr ~handles ~position_handle ~kind ~locals tbl a in
-    let tb, eb = type_expr ~handles ~position_handle ~kind ~locals tbl b in
+    let ta, ea =
+      type_expr ~handles ~position_handle ~kind ~locals ~fntbl ~in_helper tbl a
+    in
+    let tb, eb =
+      type_expr ~handles ~position_handle ~kind ~locals ~fntbl ~in_helper tbl b
+    in
     let args = [ ea; eb ] in
     (match op, ta, tb with
      | "*", Mat4, Vec4 -> Vec4, e_apply (e_fun "E.mat4_mul_vec4") args
@@ -908,8 +1166,14 @@ let rec type_expr
      | "*", Vec4, Float -> Vec4, e_apply (e_fun "E.scale_v4") [ eb; ea ]
      | "*", Vec4, Vec4 -> Vec4, e_apply (e_fun "E.mul_v4") args
      | "/", Vec2, Vec2 -> Vec2, e_apply (e_fun "E.div_v2") args
+     | "/", Vec2, Float -> Vec2, e_apply (e_fun "E.divs_v2") args
+     | "/", Float, Vec2 -> Vec2, e_apply (e_fun "E.sdiv_v2") args
      | "/", Vec3, Vec3 -> Vec3, e_apply (e_fun "E.div_v3") args
+     | "/", Vec3, Float -> Vec3, e_apply (e_fun "E.divs_v3") args
+     | "/", Float, Vec3 -> Vec3, e_apply (e_fun "E.sdiv_v3") args
      | "/", Vec4, Vec4 -> Vec4, e_apply (e_fun "E.div_v4") args
+     | "/", Vec4, Float -> Vec4, e_apply (e_fun "E.divs_v4") args
+     | "/", Float, Vec4 -> Vec4, e_apply (e_fun "E.sdiv_v4") args
      | "+", Float, Float -> Float, e_apply (e_fun "E.add_f") args
      | "-", Float, Float -> Float, e_apply (e_fun "E.sub_f") args
      | "*", Float, Float -> Float, e_apply (e_fun "E.mul_f") args
@@ -996,42 +1260,32 @@ let emit_decls loc kind decls handles initial_acc body_emit =
   build initial_acc decls
 ;;
 
-let ty_name = function
-  | Float -> "float"
-  | Int -> "int"
-  | UInt -> "uint"
-  | Bool -> "bool"
-  | Vec2 -> "vec2"
-  | Vec3 -> "vec3"
-  | Vec4 -> "vec4"
-  | IVec2 -> "ivec2"
-  | IVec3 -> "ivec3"
-  | IVec4 -> "ivec4"
-  | UVec2 -> "uvec2"
-  | UVec3 -> "uvec3"
-  | UVec4 -> "uvec4"
-  | BVec2 -> "bvec2"
-  | BVec3 -> "bvec3"
-  | BVec4 -> "bvec4"
-  | Mat2 -> "mat2"
-  | Mat3 -> "mat3"
-  | Mat4 -> "mat4"
-  | Sampler2d -> "sampler2D"
-;;
-
 (* Emit one non-declaration statement.  [locals] is the list of in-scope
-   local bindings [(name, ty, ocaml_handle)]; [new_handle] allocates fresh
-   OCaml identifiers for local var handles in nested blocks. *)
-let rec emit_stmt kind tbl handles locals position_handle new_handle = function
+   local bindings; [fntbl] maps helper names to their signatures;
+   [in_helper] marks emission inside a helper body (no stage I/O);
+   [fn_ret] is the enclosing helper's return type.  [new_handle]
+   allocates fresh OCaml identifiers for local var handles. *)
+let rec emit_stmt
+          kind
+          tbl
+          handles
+          locals
+          position_handle
+          new_handle
+          ~fntbl
+          ~in_helper
+          ~fn_ret
+  = function
   | SAssign (assign_loc, lhs_name, rhs) ->
     let target_ty, lhs =
       match find_local locals lhs_name with
-      | Some (_, l_ty, handle) ->
+      | Some (LParam _) ->
+        raise_err assign_loc "shader: cannot assign to parameter %S" lhs_name
+      | Some (LLocal (_, l_ty, handle)) ->
         l_ty, Ast_builder.Default.evar ~loc:assign_loc handle
       | None ->
         (match Hashtbl.find_opt tbl lhs_name with
-         | None ->
-           raise_err assign_loc "shader: assignment to undeclared %S" lhs_name
+         | None -> raise_err assign_loc "shader: assignment to undeclared %S" lhs_name
          | Some { b_ty; b_kind } ->
            (match b_kind, kind with
             | DUniform, _ ->
@@ -1039,10 +1293,7 @@ let rec emit_stmt kind tbl handles locals position_handle new_handle = function
             | DAttribute, _ ->
               raise_err assign_loc "shader: cannot assign to attribute %S" lhs_name
             | DVarying, `Fragment ->
-              raise_err
-                assign_loc
-                "shader: cannot assign to fragment varying %S"
-                lhs_name
+              raise_err assign_loc "shader: cannot assign to fragment varying %S" lhs_name
             | DVarying, `Vertex -> ()
             | DOutput, _ -> ());
            let lhs =
@@ -1053,7 +1304,7 @@ let rec emit_stmt kind tbl handles locals position_handle new_handle = function
            b_ty, lhs)
     in
     let rhs_ty, rhs_e =
-      type_expr ~handles ~locals ~position_handle ~kind tbl rhs
+      type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl rhs
     in
     if rhs_ty <> target_ty
     then
@@ -1066,11 +1317,22 @@ let rec emit_stmt kind tbl handles locals position_handle new_handle = function
     e_apply (e_fun "S.assign") [ lhs; rhs_e ]
   | SIf (loc, condition, then_body, else_body) ->
     let condition_ty, condition_expr =
-      type_expr ~handles ~locals ~position_handle ~kind tbl condition
+      type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl condition
     in
     if condition_ty <> Bool then raise_err loc "shader: if condition must have type bool";
     let block body =
-      emit_seq kind tbl handles locals position_handle ~declared:[] new_handle body
+      emit_seq
+        kind
+        tbl
+        handles
+        locals
+        position_handle
+        ~declared:[]
+        new_handle
+        ~fntbl
+        ~in_helper
+        ~fn_ret
+        body
     in
     Ast_builder.Default.pexp_apply
       ~loc
@@ -1085,34 +1347,109 @@ let rec emit_stmt kind tbl handles locals position_handle new_handle = function
     if kind <> `Fragment
     then raise_err loc "shader: discard is only valid in a fragment shader";
     e_fun "S.discard"
+  | SReturn (loc, e) ->
+    if not in_helper
+    then raise_err loc "shader: return is only valid inside a helper function";
+    (match e, fn_ret with
+     | None, None -> e_fun "S.return_unit"
+     | Some ex, Some rt ->
+       let ety, ee =
+         type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl ex
+       in
+       if ety <> rt
+       then
+         raise_err
+           loc
+           "shader: return type mismatch: expected %s, got %s"
+           (ty_name rt)
+           (ty_name ety);
+       e_apply (e_fun "S.return_") [ ee ]
+     | None, Some _ -> raise_err loc "shader: return; is only valid in a void helper"
+     | Some _, None -> raise_err loc "shader: cannot return a value from a void helper")
+  | SCallStmt (loc, name, args) ->
+    let typed_args =
+      List.map
+        (type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl)
+        args
+    in
+    let arg_tys = List.map fst typed_args in
+    let arg_exprs = List.map snd typed_args in
+    (match Hashtbl.find_opt fntbl name with
+     | None -> raise_err loc "shader: %S is not a declared helper function" name
+     | Some fi ->
+       check_fn_app loc name fi arg_tys;
+       (match fi.fi_ret with
+        | None ->
+          e_apply
+            (e_fun "S.fcall")
+            [ Ast_builder.Default.estring ~loc name; packed_args arg_exprs ]
+        | Some rt ->
+          e_apply
+            (e_fun "S.eval")
+            [ e_apply
+                (e_fun "E.call")
+                [ e_fun (types_path rt)
+                ; Ast_builder.Default.estring ~loc name
+                ; packed_args arg_exprs
+                ]
+            ]))
 
 (* Emit a whole block as an expression of type ['stage stmt list].
    [locals] is the in-scope local environment; [declared] tracks the names
    declared in *this* block so far (for same-scope duplicate diagnostics).
    [new_handle] allocates fresh OCaml identifiers for local var handles. *)
-and emit_seq kind tbl handles locals position_handle ~declared new_handle stmts =
+and emit_seq
+      kind
+      tbl
+      handles
+      locals
+      position_handle
+      ~declared
+      new_handle
+      ~fntbl
+      ~in_helper
+      ~fn_ret
+      stmts
+  =
   let rec take acc = function
     | [] -> List.rev acc, []
-    | (SLocal _ :: _ as rest) -> List.rev acc, rest
+    | SLocal _ :: _ as rest -> List.rev acc, rest
     | s :: rest ->
       take
-        (emit_stmt kind tbl handles locals position_handle new_handle s :: acc)
+        (emit_stmt
+           kind
+           tbl
+           handles
+           locals
+           position_handle
+           new_handle
+           ~fntbl
+           ~in_helper
+           ~fn_ret
+           s
+         :: acc)
         rest
   in
   let prefix, rest = take [] stmts in
   match rest with
   | [] -> Ast_builder.Default.elist ~loc:Location.none prefix
   | SLocal (loc, d_ty, name, init) :: tail ->
-    if not (name_ok name)
-    then raise_err loc "shader: %S is not a valid identifier" name;
-    if String.starts_with ~prefix:"gl_" name
+    if not (name_ok name) then raise_err loc "shader: %S is not a valid identifier" name;
+    if
+      String.starts_with ~prefix:"gl_" name
+      || String.starts_with ~prefix:"__" name
+      || (String.length name >= 2
+          && String.sub name 0 2 = "_p"
+          && String.length name > 2
+          && String.for_all
+               (fun c -> c >= '0' && c <= '9')
+               (String.sub name 2 (String.length name - 2)))
     then raise_err loc "shader: %S is reserved" name;
-    if is_type_name name
-    then raise_err loc "shader: %S is a type name" name;
+    if is_type_name name then raise_err loc "shader: %S is a type name" name;
     if List.mem name declared
     then raise_err loc "shader: duplicate local variable %S" name;
     let init_ty, init_e =
-      type_expr ~handles ~locals ~position_handle ~kind tbl init
+      type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl init
     in
     if init_ty <> d_ty
     then
@@ -1123,11 +1460,19 @@ and emit_seq kind tbl handles locals position_handle ~declared new_handle stmts 
         (ty_name d_ty)
         (ty_name init_ty);
     let handle = new_handle () in
-    let locals' = (name, d_ty, handle) :: locals in
+    let locals' = LLocal (name, d_ty, handle) :: locals in
     let cont =
-      emit_seq kind tbl handles locals' position_handle
+      emit_seq
+        kind
+        tbl
+        handles
+        locals'
+        position_handle
         ~declared:(name :: declared)
         new_handle
+        ~fntbl
+        ~in_helper
+        ~fn_ret
         tail
     in
     let let_e =
@@ -1149,6 +1494,55 @@ and emit_seq kind tbl handles locals position_handle ~declared new_handle stmts 
   | _ :: _ -> invalid_arg "emit_seq: internal error"
 ;;
 
+(* Emit one helper function definition as an S.fn_def statement. *)
+let emit_fn kind tbl fntbl handles position_handle new_handle (f : fndef) =
+  let params_env =
+    List.mapi (fun i (pt, pn, _) -> LParam (pn, pt, "_p" ^ string_of_int i)) f.f_params
+  in
+  let fd_params =
+    Ast_builder.Default.elist
+      ~loc:f.f_loc
+      (List.mapi
+         (fun i (pt, _, _) ->
+            Ast_builder.Default.pexp_tuple
+              ~loc:f.f_loc
+              [ e_apply (e_fun "any") [ e_fun (types_path pt) ]
+              ; Ast_builder.Default.estring ~loc:f.f_loc ("_p" ^ string_of_int i)
+              ])
+         f.f_params)
+  in
+  let fd_ret =
+    match f.f_ret with
+    | None ->
+      Ast_builder.Default.pexp_construct
+        ~loc:f.f_loc
+        { txt = Lident "None"; loc = f.f_loc }
+        None
+    | Some rt ->
+      Ast_builder.Default.pexp_construct
+        ~loc:f.f_loc
+        { txt = Lident "Some"; loc = f.f_loc }
+        (Some (e_apply (e_fun "any") [ e_fun (types_path rt) ]))
+  in
+  let body =
+    emit_seq
+      kind
+      tbl
+      handles
+      params_env
+      position_handle
+      ~declared:[]
+      new_handle
+      ~fntbl
+      ~in_helper:true
+      ~fn_ret:f.f_ret
+      f.f_body
+  in
+  e_apply
+    (e_fun "S.fn_def")
+    [ Ast_builder.Default.estring ~loc:f.f_loc f.f_name; fd_params; fd_ret; body ]
+;;
+
 let emit_payload (p : payload) =
   let loc = p.s_loc in
   let tbl = build_table p in
@@ -1163,11 +1557,36 @@ let emit_payload (p : payload) =
     incr local_count;
     "__shader_local_" ^ string_of_int !local_count
   in
-  let body =
-    emit_seq p.s_kind tbl handles [] position_handle
+  let fntbl = build_fn_table p in
+  List.iter
+    (fun f ->
+       if Hashtbl.mem tbl f.f_name
+       then raise_err f.f_loc "shader: %S conflicts with a declaration" f.f_name)
+    p.s_fns;
+  let fn_exprs =
+    List.map (emit_fn p.s_kind tbl fntbl handles position_handle new_handle) p.s_fns
+  in
+  let body_stmts =
+    emit_seq
+      p.s_kind
+      tbl
+      handles
+      []
+      position_handle
       ~declared:[]
       new_handle
+      ~fntbl
+      ~in_helper:false
+      ~fn_ret:None
       p.s_body
+  in
+  let body =
+    match fn_exprs with
+    | [] -> body_stmts
+    | _ ->
+      e_apply
+        (e_fun "List.append")
+        [ Ast_builder.Default.elist ~loc:Location.none fn_exprs; body_stmts ]
   in
   let finalize acc =
     match p.s_kind with

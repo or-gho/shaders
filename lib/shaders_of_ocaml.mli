@@ -37,6 +37,12 @@ type 'a var
 (** A statement, indexed by the stage in which it is valid. *)
 type 'stage stmt
 
+(** Existential wrapper for a shader type, used in heterogeneous
+      parameter lists. PPX/Fn plumbing; prefer {!Fn.def*}. *)
+type any_typ
+
+val any : 'a ty -> any_typ
+
 (** A sequence of statements. *)
 type 'stage block = 'stage stmt list
 
@@ -191,6 +197,11 @@ module E : sig
   val vec2 : float_s expr -> float_s expr -> vec2 expr
   val vec3 : float_s expr -> float_s expr -> float_s expr -> vec3 expr
   val vec4 : float_s expr -> float_s expr -> float_s expr -> float_s expr -> vec4 expr
+  val vec2_splat : float_s expr -> vec2 expr
+  val vec3_splat : float_s expr -> vec3 expr
+  val vec4_splat : float_s expr -> vec4 expr
+  val vec3_of_v2 : vec2 expr -> float_s expr -> vec3 expr
+  val vec4_of_v2 : vec2 expr -> float_s expr -> float_s expr -> vec4 expr
   val vec4_of_vec3 : vec3 expr -> float_s expr -> vec4 expr
 
   (** {2 Vector arithmetic} *)
@@ -199,18 +210,24 @@ module E : sig
   val sub_v2 : vec2 expr -> vec2 expr -> vec2 expr
   val mul_v2 : vec2 expr -> vec2 expr -> vec2 expr
   val div_v2 : vec2 expr -> vec2 expr -> vec2 expr
+  val divs_v2 : vec2 expr -> float_s expr -> vec2 expr
+  val sdiv_v2 : float_s expr -> vec2 expr -> vec2 expr
   val scale_v2 : float_s expr -> vec2 expr -> vec2 expr
   val neg_v2 : vec2 expr -> vec2 expr
   val add_v3 : vec3 expr -> vec3 expr -> vec3 expr
   val sub_v3 : vec3 expr -> vec3 expr -> vec3 expr
   val mul_v3 : vec3 expr -> vec3 expr -> vec3 expr
   val div_v3 : vec3 expr -> vec3 expr -> vec3 expr
+  val divs_v3 : vec3 expr -> float_s expr -> vec3 expr
+  val sdiv_v3 : float_s expr -> vec3 expr -> vec3 expr
   val scale_v3 : float_s expr -> vec3 expr -> vec3 expr
   val neg_v3 : vec3 expr -> vec3 expr
   val add_v4 : vec4 expr -> vec4 expr -> vec4 expr
   val sub_v4 : vec4 expr -> vec4 expr -> vec4 expr
   val mul_v4 : vec4 expr -> vec4 expr -> vec4 expr
   val div_v4 : vec4 expr -> vec4 expr -> vec4 expr
+  val divs_v4 : vec4 expr -> float_s expr -> vec4 expr
+  val sdiv_v4 : float_s expr -> vec4 expr -> vec4 expr
   val scale_v4 : float_s expr -> vec4 expr -> vec4 expr
   val neg_v4 : vec4 expr -> vec4 expr
 
@@ -268,6 +285,20 @@ module E : sig
   val texture2d : sampler2d expr -> vec2 expr -> vec4 expr
   val texture2d_lod : sampler2d expr -> vec2 expr -> float_s expr -> vec4 expr
   val texture_cube : sampler_cube expr -> vec3 expr -> vec4 expr
+
+  (** {2 User-defined function calls}
+
+      {!pack} and {!call} are the untyped plumbing used by the PPX
+      expander and {!Fn}; prefer {!Fn.def*} for typed helpers. *)
+
+  type packed_expr
+
+  val pack : 'a expr -> packed_expr
+  val call : 'r ty -> string -> packed_expr list -> 'r expr
+
+  (** [param ty name] reads a function parameter by name. Used by the
+        PPX expander for helper bodies. *)
+  val param : 'a ty -> string -> 'a expr
 end
 
 (** {1 Statements}
@@ -295,6 +326,176 @@ module S : sig
 
   (** Evaluate an expression for its side effects. *)
   val eval : 'a expr -> 'stage stmt
+
+  (** [return_ e] returns [e] from the enclosing function. Only valid
+        inside a {!Fn} helper body or a PPX helper; meaningless in a
+        stage [body]. *)
+  val return_ : 'a expr -> 'stage stmt
+
+  (** [return_unit] returns from a [void] helper. *)
+  val return_unit : 'stage stmt
+
+  (** [fn_def name params ret body] declares a top-level helper
+        function. [params] pairs each parameter's type with its shader
+        name; [ret] is [None] for [void]. Used by the PPX expander;
+        prefer {!Fn.def*}. *)
+  val fn_def
+    :  string
+    -> (any_typ * string) list
+    -> any_typ option
+    -> 'stage block
+    -> 'stage stmt
+
+  (** [fcall name args] calls a [void] helper as a statement. *)
+  val fcall : string -> E.packed_expr list -> 'stage stmt
+end
+
+(** {1 User-defined functions}
+
+      Each [def*] declares a shader helper and passes the caller-side
+      function that emits a call to it to its continuation [k]. The
+      caller function is fully typed, so argument counts and types are
+      checked by OCaml. Helpers cannot read varyings, attributes,
+      fragment outputs, [frag_coord], or [gl_Position]; pass them as
+      parameters instead. *)
+
+module Fn : sig
+  (** [def0 name ret body k] defines a nullary helper returning [ret]
+        whose body is the expression [body]. *)
+  val def0
+    :  string
+    -> 'r ty
+    -> 'r expr
+    -> ((unit -> 'r expr) -> 'stage block)
+    -> 'stage block
+
+  (** Block-bodied variant: [body] returns the full statement list and
+        must end with {!S.return_}. *)
+  val def0_block
+    :  string
+    -> 'r ty
+    -> (unit -> 'stage block)
+    -> ((unit -> 'r expr) -> 'stage block)
+    -> 'stage block
+
+  (** Void helper: [body] returns statements (ending in {!S.return_unit}
+        or falling off the end); the caller receives a statement
+        emitter. *)
+  val def0_void
+    :  string
+    -> (unit -> 'stage block)
+    -> ((unit -> 'stage stmt) -> 'stage block)
+    -> 'stage block
+
+  val def1
+    :  string
+    -> 'a ty
+    -> 'r ty
+    -> ('a expr -> 'r expr)
+    -> (('a expr -> 'r expr) -> 'stage block)
+    -> 'stage block
+
+  val def1_block
+    :  string
+    -> 'a ty
+    -> 'r ty
+    -> ('a expr -> 'stage block)
+    -> (('a expr -> 'r expr) -> 'stage block)
+    -> 'stage block
+
+  val def1_void
+    :  string
+    -> 'a ty
+    -> ('a expr -> 'stage block)
+    -> (('a expr -> 'stage stmt) -> 'stage block)
+    -> 'stage block
+
+  val def2
+    :  string
+    -> 'a ty
+    -> 'b ty
+    -> 'r ty
+    -> ('a expr -> 'b expr -> 'r expr)
+    -> (('a expr -> 'b expr -> 'r expr) -> 'stage block)
+    -> 'stage block
+
+  val def2_block
+    :  string
+    -> 'a ty
+    -> 'b ty
+    -> 'r ty
+    -> ('a expr -> 'b expr -> 'stage block)
+    -> (('a expr -> 'b expr -> 'r expr) -> 'stage block)
+    -> 'stage block
+
+  val def2_void
+    :  string
+    -> 'a ty
+    -> 'b ty
+    -> ('a expr -> 'b expr -> 'stage block)
+    -> (('a expr -> 'b expr -> 'stage stmt) -> 'stage block)
+    -> 'stage block
+
+  val def3
+    :  string
+    -> 'a ty
+    -> 'b ty
+    -> 'c ty
+    -> 'r ty
+    -> ('a expr -> 'b expr -> 'c expr -> 'r expr)
+    -> (('a expr -> 'b expr -> 'c expr -> 'r expr) -> 'stage block)
+    -> 'stage block
+
+  val def3_block
+    :  string
+    -> 'a ty
+    -> 'b ty
+    -> 'c ty
+    -> 'r ty
+    -> ('a expr -> 'b expr -> 'c expr -> 'stage block)
+    -> (('a expr -> 'b expr -> 'c expr -> 'r expr) -> 'stage block)
+    -> 'stage block
+
+  val def3_void
+    :  string
+    -> 'a ty
+    -> 'b ty
+    -> 'c ty
+    -> ('a expr -> 'b expr -> 'c expr -> 'stage block)
+    -> (('a expr -> 'b expr -> 'c expr -> 'stage stmt) -> 'stage block)
+    -> 'stage block
+
+  val def4
+    :  string
+    -> 'a ty
+    -> 'b ty
+    -> 'c ty
+    -> 'd ty
+    -> 'r ty
+    -> ('a expr -> 'b expr -> 'c expr -> 'd expr -> 'r expr)
+    -> (('a expr -> 'b expr -> 'c expr -> 'd expr -> 'r expr) -> 'stage block)
+    -> 'stage block
+
+  val def4_block
+    :  string
+    -> 'a ty
+    -> 'b ty
+    -> 'c ty
+    -> 'd ty
+    -> 'r ty
+    -> ('a expr -> 'b expr -> 'c expr -> 'd expr -> 'stage block)
+    -> (('a expr -> 'b expr -> 'c expr -> 'd expr -> 'r expr) -> 'stage block)
+    -> 'stage block
+
+  val def4_void
+    :  string
+    -> 'a ty
+    -> 'b ty
+    -> 'c ty
+    -> 'd ty
+    -> ('a expr -> 'b expr -> 'c expr -> 'd expr -> 'stage block)
+    -> (('a expr -> 'b expr -> 'c expr -> 'd expr -> 'stage stmt) -> 'stage block)
+    -> 'stage block
 end
 
 (** {1 Stages}

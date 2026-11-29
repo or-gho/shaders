@@ -301,6 +301,75 @@ let ppx_locals_vertex =
        } |}]
 ;;
 
+(* Helper functions (typed, void, forward references, early return),
+   splat constructors vecN(s) / vecN(v2, f...), and vec/scalar plus
+   scalar/vec division. *)
+let ppx_fns_fragment =
+  [%shader.fragment
+    {| uniform u_time : float;
+       float bump2(float x) { return bump(x) * 2.0; }
+       float bump(float x) { return x + 1.0; }
+       vec3 tint(float s) { return vec3(s); }
+       vec3 shade(vec3 n, vec3 l, vec3 v) {
+         vec3 h = normalize(l + v);
+         return vec3(pow(max(dot(n, h), 0.0), 32.0));
+       }
+       void clip(float x) {
+         if (x < 0.0) { return; }
+       }
+       void {
+         float t = u_time;
+         vec3 n = vec3(0.0, 0.0, 1.0);
+         vec3 l = normalize(vec3(0.3, 0.5, 0.8));
+         vec3 v = vec3(0.0, 0.0, -1.0);
+         float a = bump2(t);
+         float b = bump(t);
+         vec3 c = tint(0.5);
+         vec3 s = shade(n, l, v);
+         vec3 d = vec3(1.0, 2.0, 4.0) / 2.0;
+         vec3 e = 4.0 / vec3(1.0, 2.0, 4.0);
+         vec3 g = vec3(8.0, 8.0, 8.0) / vec3(2.0);
+         clip(t);
+         frag_color = vec4(c * (a + b) + s + d + e + g, 1.0);
+       } |}]
+;;
+
+let ppx_fns_vertex =
+  [%shader.vertex
+    {| attribute position : vec3;
+       uniform u_mvp : mat4;
+       vec3 shrink(vec3 p) { return p * 0.5; }
+       void {
+         vec3 p = shrink(position);
+         gl_Position = u_mvp * vec4(p, 1.0);
+       } |}]
+;;
+
+(* Builder-API helpers: Fn.def1 (expression body) and Fn.def2_void
+   (statement call site). *)
+let builder_fns_fragment =
+  let fb = Fragment.create () in
+  let fb, u = Fragment.uniform "u" Ty.float fb in
+  let fb, o = Fragment.output "frag_color" Ty.vec4 fb in
+  Fragment.body
+    fb
+    (Fn.def1
+       "twice"
+       Ty.float
+       Ty.float
+       (fun x -> E.mul_f x (E.float 2.0))
+       (fun twice ->
+          Fn.def2_void
+            "mark"
+            Ty.float
+            Ty.float
+            (fun x y -> [ S.eval (E.add_f x y) ])
+            (fun mark ->
+               [ mark u (E.float 1.0)
+               ; S.assign o (E.vec4 (twice u) (twice u) (twice u) (E.float 1.0))
+               ])))
+;;
+
 (* Minimal vertex shader: no inputs/varyings, constant gl_Position. *)
 let trivial_vertex =
   let vb = Vertex.create () in
@@ -502,18 +571,34 @@ let test_matrix_attribute_reflection_location () =
 
 let test_ppx_sampler_texture () =
   let glsl =
-    compile_ok ~label:"PPX sampler GLSL" ~backend:GLSL_ES ppx_textured_vertex ppx_textured_fragment
+    compile_ok
+      ~label:"PPX sampler GLSL"
+      ~backend:GLSL_ES
+      ppx_textured_vertex
+      ppx_textured_fragment
   in
   let wgsl =
-    compile_ok ~label:"PPX sampler WGSL" ~backend:WGSL ppx_textured_vertex ppx_textured_fragment
+    compile_ok
+      ~label:"PPX sampler WGSL"
+      ~backend:WGSL
+      ppx_textured_vertex
+      ppx_textured_fragment
   in
-  Alcotest.(check bool) "GLSL texture sampling emitted" true
+  Alcotest.(check bool)
+    "GLSL texture sampling emitted"
+    true
     (contains_sub glsl.fragment "texture(tex, uv)");
-  Alcotest.(check bool) "WGSL texture sampled" true
+  Alcotest.(check bool)
+    "WGSL texture sampled"
+    true
     (contains_sub wgsl.fragment "textureSample(tex, tex_sampler, input.uv)");
-  Alcotest.(check bool) "WGSL texture binding emitted" true
+  Alcotest.(check bool)
+    "WGSL texture binding emitted"
+    true
     (contains_sub wgsl.fragment "var tex: texture_2d<f32>");
-  Alcotest.(check bool) "WGSL sampler binding emitted" true
+  Alcotest.(check bool)
+    "WGSL sampler binding emitted"
+    true
     (contains_sub wgsl.fragment "var tex_sampler: sampler");
   validate_glsl_es_program ~label:"PPX sampler GLSL" glsl;
   validate_wgsl_program ~label:"PPX sampler WGSL" wgsl
@@ -623,6 +708,50 @@ let test_ppx_ergonomics () =
   validate_glsl_program ~label:"ppx ergonomics GLSL" glsl;
   validate_glsl_es_program ~label:"ppx ergonomics GLSL ES" glsl_es;
   validate_wgsl_program ~label:"ppx ergonomics WGSL" wgsl
+;;
+
+(* PPX ergonomics batch 2: helper functions, splat constructors, and
+   vec/scalar + scalar/vec division. *)
+let test_ppx_fns () =
+  let glsl =
+    compile_ok ~label:"ppx fns GLSL" ~backend:GLSL ppx_fns_vertex ppx_fns_fragment
+  in
+  let wgsl =
+    compile_ok ~label:"ppx fns WGSL" ~backend:WGSL ppx_fns_vertex ppx_fns_fragment
+  in
+  Alcotest.(check bool)
+    "GLSL emits helper prototypes before main"
+    true
+    (contains_sub glsl.fragment "float _fn_bump2(float _p0)"
+     && contains_sub glsl.fragment "float _fn_bump(float _p0)"
+     && String.length glsl.fragment > 0);
+  Alcotest.(check bool)
+    "GLSL emits splat constructors"
+    true
+    (contains_sub glsl.fragment "vec3(_p0)");
+  Alcotest.(check bool)
+    "WGSL emits helper functions"
+    true
+    (contains_sub wgsl.fragment "fn _fn_bump2"
+     && contains_sub wgsl.fragment "fn _fn_shade");
+  Alcotest.(check bool)
+    "WGSL emits void helper call"
+    true
+    (contains_sub wgsl.fragment "_fn_clip(");
+  validate_glsl_program ~label:"ppx fns GLSL" glsl;
+  validate_glsl_es_program
+    ~label:"ppx fns GLSL ES"
+    (compile_ok ~label:"ppx fns GLSL ES" ~backend:GLSL_ES ppx_fns_vertex ppx_fns_fragment);
+  validate_wgsl_program ~label:"ppx fns WGSL" wgsl;
+  let builder =
+    compile_ok ~label:"builder fns" ~backend:WGSL trivial_vertex builder_fns_fragment
+  in
+  Alcotest.(check bool)
+    "builder Fn.def emits WGSL helpers"
+    true
+    (contains_sub builder.fragment "fn _fn_twice"
+     && contains_sub builder.fragment "fn _fn_mark"
+     && contains_sub builder.fragment "_fn_mark(")
 ;;
 
 (* ------------------------------------------------------------------ *)
@@ -1556,6 +1685,10 @@ let () =
             "local bindings, unary minus, vec ops, comparisons"
             `Slow
             test_ppx_ergonomics
+        ; Alcotest.test_case
+            "helper functions, splats, vec/scalar division"
+            `Slow
+            test_ppx_fns
         ] )
     ; ( "backends"
       , [ Alcotest.test_case "WGSL produces non-empty output" `Quick test_wgsl_non_empty

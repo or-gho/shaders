@@ -65,41 +65,20 @@ let lighting_fragment_shader =
        varying v_normal : vec3;
        varying v_position : vec3;
        uniform u_time : float;
+       vec3 light_dir() { return normalize(vec3(0.4, 0.8, 1.0)); }
+       vec3 light_pos() { return vec3(0.0, 0.0, 3.0); }
+       float specular(vec3 n, vec3 p) {
+         vec3 h = normalize(normalize(light_dir())
+                            + normalize(light_pos() - p));
+         return pow(max(dot(n, h), 0.0), 24.0);
+       }
        void {
-         frag_color = vec4(
-           (0.15 + 0.04 * sin(u_time)
-             + max(dot(normalize(v_normal),
-                       normalize(vec3(0.4, 0.8, 1.0))), 0.0))
-               * v_color
-             + vec3(
-                 pow(
-                   max(
-                     dot(
-                       normalize(v_normal),
-                       normalize(
-                         normalize(vec3(0.4, 0.8, 1.0))
-                         + normalize(vec3(0.0, 0.0, 3.0) - v_position))),
-                     0.0),
-                   24.0),
-                 pow(
-                   max(
-                     dot(
-                       normalize(v_normal),
-                       normalize(
-                         normalize(vec3(0.4, 0.8, 1.0))
-                         + normalize(vec3(0.0, 0.0, 3.0) - v_position))),
-                     0.0),
-                   24.0),
-                 pow(
-                   max(
-                     dot(
-                       normalize(v_normal),
-                       normalize(
-                         normalize(vec3(0.4, 0.8, 1.0))
-                         + normalize(vec3(0.0, 0.0, 3.0) - v_position))),
-                     0.0),
-                   24.0)),
-           1.0);
+         vec3 N = normalize(v_normal);
+         vec3 L = light_dir();
+         float ambient = 0.15 + 0.04 * sin(u_time);
+         float ndotl = max(dot(N, L), 0.0);
+         float spec = specular(N, v_position);
+         frag_color = vec4((ambient + ndotl) * v_color + vec3(spec), 1.0);
        } |}]
 ;;
 
@@ -177,7 +156,6 @@ let textured_fragment_shader =
   [%shader.fragment
     {| varying uv : vec2;
        uniform tex : sampler2D;
-       output frag_color : vec4;
        void { frag_color = texture(tex, uv); } |}]
 ;;
 
@@ -185,42 +163,22 @@ let procedural_fragment_shader =
   [%shader.fragment
     {| varying v_color : vec3;
        uniform u_time : float;
+       float grid_axis(float g, float w, float d) {
+         return smoothstep(
+           max(w, abs(d)),
+           max(w, abs(d)) * 2.0,
+           min(fract(g), 1.0 - fract(g)));
+       }
        void {
+         float gx = frag_coord().x / 28.0 + u_time;
+         float gy = frag_coord().y / 28.0;
+         float sx = grid_axis(gx, fwidth(gx), dpdx(gx));
+         float sy = grid_axis(gy, fwidth(gy), dpdy(gy));
          frag_color = vec4(
-           v_color * (
-             max(
-               smoothstep(
-                 max(
-                   fwidth(frag_coord().x / 28.0 + u_time),
-                   abs(dpdx(frag_coord().x / 28.0 + u_time))),
-                 max(
-                   fwidth(frag_coord().x / 28.0 + u_time),
-                   abs(dpdx(frag_coord().x / 28.0 + u_time))) * 2.0,
-                 min(
-                   fract(frag_coord().x / 28.0 + u_time),
-                   1.0 - fract(frag_coord().x / 28.0 + u_time))),
-               smoothstep(
-                 max(
-                   fwidth(frag_coord().y / 28.0),
-                   abs(dpdy(frag_coord().y / 28.0))),
-                 max(
-                   fwidth(frag_coord().y / 28.0),
-                   abs(dpdy(frag_coord().y / 28.0))) * 2.0,
-                 min(
-                   fract(frag_coord().y / 28.0),
-                   1.0 - fract(frag_coord().y / 28.0))))
-               * mix(
-                   0.2,
-                   1.0,
-                   fract(
-                     floor(frag_coord().x / 28.0 + u_time)
-                     + floor(frag_coord().y / 28.0)))),
+           v_color * max(sx, sy)
+             * mix(0.2, 1.0, fract(floor(gx) + floor(gy))),
            1.0);
-         if (fract(
-               (frag_coord().x / 28.0 + u_time)
-               + frag_coord().y / 28.0) < 0.025) {
-           discard;
-         }
+         if (fract(gx + gy) < 0.025) { discard; }
        } |}]
 ;;
 
