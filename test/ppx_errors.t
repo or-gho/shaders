@@ -634,3 +634,31 @@ Array types are not valid in stage interface declarations.
                                                     ^
   Error: shader: expected ;
   [2]
+
+Whole-array assignment is rejected; elements must be assigned
+individually.
+
+  $ cat > c53.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { float w[2] = float[2](1.0, 2.0); float v[2] = float[2](3.0, 4.0); w = v; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c53.ml
+  File "c53.ml", line 1, characters 102-103:
+  1 | let _ = [%shader.fragment {| void { float w[2] = float[2](1.0, 2.0); float v[2] = float[2](3.0, 4.0); w = v; } |}];;
+                                                                                                            ^
+  Error: shader: whole-array assignment is not supported; use element
+         assignment "w"[i] = ...
+  [2]
+
+Array locals cannot be copy-initialised from another array; the
+initializer must be an array constructor.
+
+  $ cat > c54.ml <<'EOF'
+  > let _ = [%shader.fragment {| void { float w[2] = float[2](1.0, 2.0); float v[2] = w; } |}];;
+  > EOF
+  $ ocamlc -c -ppx ./ppx_cli.exe c54.ml
+  File "c54.ml", line 1, characters 75-76:
+  1 | let _ = [%shader.fragment {| void { float w[2] = float[2](1.0, 2.0); float v[2] = w; } |}];;
+                                                                                 ^
+  Error: shader: array local "v" must be initialized with an array constructor
+         T[N](...)
+  [2]

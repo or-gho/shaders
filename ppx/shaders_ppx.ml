@@ -1705,6 +1705,14 @@ let rec emit_stmt
         assign_loc
         lhs_name
     in
+    (match target_ty with
+     | TArray _ ->
+       raise_err
+         assign_loc
+         "shader: whole-array assignment is not supported; use element assignment %S[i] \
+          = ..."
+         lhs_name
+     | _ -> ());
     let rhs_ty, rhs_e =
       type_expr ~handles ~locals ~position_handle ~kind ~fntbl ~in_helper tbl rhs
     in
@@ -2018,6 +2026,14 @@ and emit_seq
         name
         (ty_name d_ty)
         (ty_name init_ty);
+    (match d_ty, init with
+     | TArray _, EArrMake _ -> ()
+     | TArray _, _ ->
+       raise_err
+         loc
+         "shader: array local %S must be initialized with an array constructor T[N](...)"
+         name
+     | _ -> ());
     let handle = new_handle () in
     let locals' = LLocal (name, d_ty, handle) :: locals in
     let cont =

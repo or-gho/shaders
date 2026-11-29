@@ -443,19 +443,6 @@ module Glsl = struct
          ^ expr e
          ^ ";\n"
        | _ -> p1 ^ Types.glsl_name typ ^ " " ^ name ^ " = " ^ expr e ^ ";\n")
-    | Stmt.Decl_var (typ, name, e) ->
-      (match typ with
-       | Types.Array (n, elem) ->
-         p1
-         ^ Types.glsl_name elem
-         ^ " "
-         ^ name
-         ^ "["
-         ^ string_of_int n
-         ^ "] = "
-         ^ expr e
-         ^ ";\n"
-       | _ -> p1 ^ Types.glsl_name typ ^ " " ^ name ^ " = " ^ expr e ^ ";\n")
     | Stmt.Expr_stmt e -> p1 ^ expr e ^ ";\n"
     | Stmt.If (c, thn, els) ->
       if els = []
@@ -967,8 +954,6 @@ module Wgsl = struct
       p1 ^ ref_of scope name ^ "[" ^ expr scope i ^ "] = " ^ expr scope e ^ ";\n"
     | Stmt.Let (typ, name, e) ->
       p1 ^ "var " ^ name ^ ": " ^ Types.wgsl_name typ ^ " = " ^ expr scope e ^ ";\n"
-    | Stmt.Decl_var (typ, name, e) ->
-      p1 ^ "var " ^ name ^ ": " ^ Types.wgsl_name typ ^ " = " ^ expr scope e ^ ";\n"
     | Stmt.Expr_stmt e -> p1 ^ "_ = " ^ expr scope e ^ ";\n"
     | Stmt.If (c, thn, els) ->
       if els = []
@@ -1251,6 +1236,326 @@ end
 (* Interface validation & Public API                                   *)
 (* ================================================================== *)
 
+(* ================================================================== *)
+(* IR validation — consumer-side airlock for [Shader.t] invariants.     *)
+(* Producers (the façade and the PPX) check contracts at construction  *)
+(* time; we re-assert them here so malformed IR fails loudly instead   *)
+(* of emitting invalid GLSL/WGSL.                                       *)
+(* ================================================================== *)
+
+let validate_shader : type s. bool -> (s, _, _, _) Shader.t -> (unit, string) result =
+  fun is_vertex sh ->
+  let ( >>= ) = Result.bind in
+  let err fmt = Printf.ksprintf (fun m -> Error ("transpile: " ^ m)) fmt in
+  (* ---- stage structure ---- *)
+  let stage_check =
+    if is_vertex
+    then (
+      match sh.position with
+      | None -> err "vertex shader has no gl_Position output"
+      | Some (_, n) ->
+        if n <> "gl_Position"
+        then err "vertex position output must be named gl_Position"
+        else if sh.outs <> []
+        then err "vertex shader cannot have outputs"
+        else Ok ())
+    else if sh.position <> None
+    then err "fragment shader cannot have a gl_Position output"
+    else if sh.attrs <> []
+    then err "fragment shader cannot have attributes"
+    else Ok ()
+  in
+  stage_check
+  (* ---- declaration hygiene: unique, valid, non-array names ---- *)
+  >>= fun () ->
+  let decls =
+    List.map (fun (Any ty, n) -> "attribute", Any ty, n) sh.attrs
+    @ List.map (fun (Any ty, n) -> "uniform", Any ty, n) sh.unifs
+    @ List.map (fun (Any ty, n) -> "varying", Any ty, n) sh.varys
+    @ List.map (fun (Any ty, n) -> "output", Any ty, n) sh.outs
+  in
+  let names = List.map (fun (_, _, n) -> n) decls in
+  if List.length names <> List.length (List.sort_uniq compare names)
+  then err "duplicate declaration name"
+  else (
+    let rec go = function
+      | [] -> Ok ()
+      | (kind, Any ty, name) :: rest ->
+        if Types.is_array ty
+        then err "%s %S: arrays are only supported for local variables" kind name
+        else (
+          match
+            try Ok (Shader.check_name kind name []) with
+            | Invalid_argument m -> Error m
+          with
+          | Error _ as e -> e
+          | Ok () -> go rest)
+    in
+    go decls
+    (* ---- function table from top-level Fn_defs ---- *)
+    >>= fun () ->
+    let fns, top_body = split_fns sh.body in
+    let fn_tbl = Hashtbl.create 8 in
+    let rec add_fns = function
+      | [] -> Ok ()
+      | fd :: rest ->
+        if Hashtbl.mem fn_tbl fd.Stmt.fd_name
+        then err "duplicate function %S" fd.Stmt.fd_name
+        else (
+          Hashtbl.add fn_tbl fd.Stmt.fd_name fd;
+          if not (Shader.is_ident fd.Stmt.fd_name)
+          then err "%S is not a valid function name" fd.Stmt.fd_name
+          else if
+            String.starts_with ~prefix:"gl_" fd.Stmt.fd_name
+            || String.starts_with ~prefix:"__" fd.Stmt.fd_name
+            || Shader.is_generated_prefix fd.Stmt.fd_name
+          then err "%S is reserved" fd.Stmt.fd_name
+          else (
+            match
+              List.find_map
+                (fun (Any pty, pn) ->
+                   if Types.is_array pty
+                   then
+                     Some
+                       (Printf.sprintf
+                          "function %S: array parameters are not supported"
+                          fd.Stmt.fd_name)
+                   else if not (Shader.is_ident pn)
+                   then
+                     Some
+                       (Printf.sprintf
+                          "function %S: %S is not a valid parameter name"
+                          fd.Stmt.fd_name
+                          pn)
+                   else None)
+                fd.Stmt.fd_params
+            with
+            | Some m -> err "%s" m
+            | None ->
+              (match fd.Stmt.fd_ret with
+               | Some (Any rty) when Types.is_array rty ->
+                 err "function %S: array return types are not supported" fd.Stmt.fd_name
+               | _ -> add_fns rest)))
+    in
+    add_fns fns
+    (* ---- bodies ---- *)
+    >>= fun () ->
+    let check_any pk =
+      match pk with
+      | Expr.Pack e ->
+        let bad = ref None in
+        let note m = if !bad = None then bad := Some m in
+        ignore
+          (Expr.exists
+             (fun (type c) (x : c Expr.t) ->
+                (match x with
+                 | Expr.Call (ty, name, args) ->
+                   (match Hashtbl.find_opt fn_tbl name with
+                    | None -> note (Printf.sprintf "call to undefined function %S" name)
+                    | Some fd ->
+                      (match fd.Stmt.fd_ret with
+                       | None ->
+                         note
+                           (Printf.sprintf "%S returns void; call it as a statement" name)
+                       | Some (Any rty) ->
+                         if List.length args <> List.length fd.Stmt.fd_params
+                         then
+                           note
+                             (Printf.sprintf
+                                "%S expects %d argument(s), got %d"
+                                name
+                                (List.length fd.Stmt.fd_params)
+                                (List.length args))
+                         else if not (Types.equal_any_typ (Types.Any ty) (Types.Any rty))
+                         then note (Printf.sprintf "%S return type mismatch" name)));
+                   List.iter
+                     (fun pk ->
+                        match pk with
+                        | Expr.Pack a ->
+                          if Types.is_array (Expr.ty a)
+                          then note "array argument to a function")
+                     args
+                 | Expr.Arr_make (d, es) ->
+                   (match d with
+                    | Types.Array (n, elem) ->
+                      if n <= 0 then note "array size must be positive";
+                      if List.length es <> n
+                      then note "array constructor arity does not match its size";
+                      List.iter
+                        (fun e ->
+                           if Types.is_array (Expr.ty e)
+                           then note "nested array elements are not supported"
+                           else if
+                             not
+                               (Types.equal_any_typ
+                                  (Types.Any (Expr.ty e))
+                                  (Types.Any elem))
+                           then note "array element type mismatch")
+                        es
+                    | _ -> note "Arr_make with a non-array type descriptor")
+                 | Expr.Arr_get (d, a, _) ->
+                   if not (Types.equal_any_typ (Types.Any d) (Types.Any (Expr.ty a)))
+                   then note "Arr_get type descriptor does not match its array"
+                 | _ -> ());
+                false)
+             e);
+        (match !bad with
+         | Some m -> err "%s" m
+         | None -> Ok ())
+    in
+    let check_packed_args args =
+      let rec go = function
+        | [] -> Ok ()
+        | pk :: rest ->
+          (match check_any pk with
+           | Error _ as e -> e
+           | Ok () ->
+             (match pk with
+              | Expr.Pack e ->
+                if Types.is_array (Expr.ty e)
+                then err "array argument to a function"
+                else go rest))
+      in
+      go args
+    in
+    let rec validate_stmts ~in_fn ~in_loop ~fn_ret stmts =
+      match stmts with
+      | [] -> Ok ()
+      | s :: rest ->
+        (match validate_stmt ~in_fn ~in_loop ~fn_ret s with
+         | Error _ as e -> e
+         | Ok () -> validate_stmts ~in_fn ~in_loop ~fn_ret rest)
+    and validate_stmt ~in_fn ~in_loop ~fn_ret s =
+      let cont stmts = validate_stmts ~in_fn ~in_loop ~fn_ret stmts in
+      match s with
+      | Stmt.Assign ((ty, _), e) ->
+        if Types.is_array ty
+        then err "whole-array assignment is not supported; use element assignment"
+        else check_any (Expr.Pack e)
+      | Stmt.Assign_index ((_, _), i, e) ->
+        if Types.is_array (Expr.ty e)
+        then err "nested array elements are not supported"
+        else (
+          match check_any (Expr.Pack i) with
+          | Error _ as err' -> err'
+          | Ok () -> check_any (Expr.Pack e))
+      | Stmt.Let (ty, _name, e) ->
+        if Types.is_array ty
+        then (
+          match e with
+          | Expr.Arr_make (d, _) ->
+            if Types.equal_any_typ (Types.Any ty) (Types.Any d)
+            then check_any (Expr.Pack e)
+            else err "array binding type does not match its initializer"
+          | _ -> err "array local must be initialized with an array constructor")
+        else if Types.is_array (Expr.ty e)
+        then err "array-typed expression in non-array binding"
+        else check_any (Expr.Pack e)
+      | Stmt.Expr_stmt e ->
+        if Types.is_array (Expr.ty e)
+        then err "array-typed expression statement"
+        else check_any (Expr.Pack e)
+      | Stmt.If (c, thn, els) ->
+        (match check_any (Expr.Pack c) with
+         | Error _ as e -> e
+         | Ok () ->
+           (match cont thn with
+            | Error _ as e -> e
+            | Ok () -> cont els))
+      | Stmt.For ((ty, _), start, stop, body) ->
+        if Types.is_array ty
+        then err "for-loop variable cannot be an array"
+        else (
+          match check_any (Expr.Pack start) with
+          | Error _ as e -> e
+          | Ok () ->
+            (match check_any (Expr.Pack stop) with
+             | Error _ as e -> e
+             | Ok () -> validate_stmts ~in_fn ~in_loop:true ~fn_ret body))
+      | Stmt.While (c, body) ->
+        (match check_any (Expr.Pack c) with
+         | Error _ as e -> e
+         | Ok () -> validate_stmts ~in_fn ~in_loop:true ~fn_ret body)
+      | Stmt.DoWhile (body, c) ->
+        (match validate_stmts ~in_fn ~in_loop:true ~fn_ret body with
+         | Error _ as e -> e
+         | Ok () -> check_any (Expr.Pack c))
+      | Stmt.Switch (e, cases, dflt) ->
+        (match check_any (Expr.Pack e) with
+         | Error _ as e -> e
+         | Ok () ->
+           let rec go_cases = function
+             | [] ->
+               (match dflt with
+                | None -> Ok ()
+                | Some b -> cont b)
+             | (_, b) :: rest ->
+               (match cont b with
+                | Error _ as e -> e
+                | Ok () -> go_cases rest)
+           in
+           go_cases cases)
+      | Stmt.Block body -> cont body
+      | Stmt.Fn_def _ -> err "function definitions must be top-level"
+      | Stmt.Break -> if in_loop then Ok () else err "break outside a loop"
+      | Stmt.Continue -> if in_loop then Ok () else err "continue outside a loop"
+      | Stmt.Discard ->
+        if is_vertex then err "discard is only valid in fragment shaders" else Ok ()
+      | Stmt.Return e ->
+        if not in_fn
+        then err "return outside a function"
+        else (
+          match fn_ret with
+          | None -> err "return value in a void function"
+          | Some (Any rty) ->
+            (match check_any (Expr.Pack e) with
+             | Error _ as e -> e
+             | Ok () ->
+               if Types.equal_any_typ (Types.Any (Expr.ty e)) (Types.Any rty)
+               then Ok ()
+               else err "return type mismatch"))
+      | Stmt.Return_unit ->
+        if not in_fn
+        then err "return outside a function"
+        else (
+          match fn_ret with
+          | Some _ -> err "void return in a value-returning function"
+          | None -> Ok ())
+      | Stmt.Fn_apply (name, args) ->
+        (match Hashtbl.find_opt fn_tbl name with
+         | None -> err "call to undefined function %S" name
+         | Some fd ->
+           (match fd.Stmt.fd_ret with
+            | Some _ -> err "%S returns a value; call it in an expression" name
+            | None ->
+              if List.length args <> List.length fd.Stmt.fd_params
+              then
+                err
+                  "%S expects %d argument(s), got %d"
+                  name
+                  (List.length fd.Stmt.fd_params)
+                  (List.length args)
+              else check_packed_args args))
+    in
+    (* validate each top-level helper body, then the stage body *)
+    match
+      List.fold_left
+        (fun acc fd ->
+           match acc with
+           | Error _ -> acc
+           | Ok () ->
+             validate_stmts
+               ~in_fn:true
+               ~in_loop:false
+               ~fn_ret:fd.Stmt.fd_ret
+               fd.Stmt.fd_body)
+        (Ok ())
+        fns
+    with
+    | Error _ as e -> e
+    | Ok () -> validate_stmts ~in_fn:false ~in_loop:false ~fn_ret:None top_body)
+;;
+
 let check_interface
       (v : (Shader.vertex_stage, _, _, _) Shader.t)
       (f : (Shader.fragment_stage, _, _, _) Shader.t)
@@ -1313,19 +1618,25 @@ let check_interface
 let compile_vertex ?(backend = GLSL) (sh : (Shader.vertex_stage, _, _, _) Shader.t)
   : string
   =
-  match backend with
-  | GLSL -> Glsl.emit_vertex ~es:false sh
-  | GLSL_ES -> Glsl.emit_vertex ~es:true sh
-  | WGSL -> Wgsl.emit_vertex sh
+  match validate_shader true sh with
+  | Error msg -> invalid_arg msg
+  | Ok () ->
+    (match backend with
+     | GLSL -> Glsl.emit_vertex ~es:false sh
+     | GLSL_ES -> Glsl.emit_vertex ~es:true sh
+     | WGSL -> Wgsl.emit_vertex sh)
 ;;
 
 let compile_fragment ?(backend = GLSL) (sh : (Shader.fragment_stage, _, _, _) Shader.t)
   : string
   =
-  match backend with
-  | GLSL -> Glsl.emit_fragment ~es:false sh
-  | GLSL_ES -> Glsl.emit_fragment ~es:true sh
-  | WGSL -> Wgsl.emit_fragment sh
+  match validate_shader false sh with
+  | Error msg -> invalid_arg msg
+  | Ok () ->
+    (match backend with
+     | GLSL -> Glsl.emit_fragment ~es:false sh
+     | GLSL_ES -> Glsl.emit_fragment ~es:true sh
+     | WGSL -> Wgsl.emit_fragment sh)
 ;;
 
 let compile_pair
@@ -1334,7 +1645,10 @@ let compile_pair
       (f : (Shader.fragment_stage, _, _, _) Shader.t)
   : (string * string, string) result
   =
-  match check_interface v f with
-  | Error _ as err -> err
-  | Ok () -> Ok (compile_vertex ~backend v, compile_fragment ~backend f)
+  match validate_shader true v, validate_shader false f with
+  | Error msg, _ | _, Error msg -> Error msg
+  | Ok (), Ok () ->
+    (match check_interface v f with
+     | Error _ as err -> err
+     | Ok () -> Ok (compile_vertex ~backend v, compile_fragment ~backend f))
 ;;

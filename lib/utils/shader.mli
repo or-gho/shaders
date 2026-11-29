@@ -45,6 +45,8 @@ val with_output
   -> (fragment_stage, 'i, 'v, 'a * 'o) builder * 'a Stmt.ref_
 
 val check_name : string -> string -> string list -> unit
+val is_ident : string -> bool
+val is_generated_prefix : string -> bool
 
 val vertex_body
   :  (vertex_stage, 'i, 'v, unit) builder

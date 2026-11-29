@@ -171,6 +171,21 @@ let wgsl_keywords =
 
 let decl_names b = List.map snd (b.b_attrs @ b.b_unifs @ b.b_varys @ b.b_outs)
 
+(* Names the compiler generates for its own bindings: [_lN] local
+   variables, [_pN] helper parameters, [_fN] canonical for-loop
+   variables. Users may not declare identifiers in these namespaces. *)
+let is_generated_prefix name =
+  String.length name >= 2
+  && (String.sub name 0 2 = "_l"
+      || String.sub name 0 2 = "_p"
+      || String.sub name 0 2 = "_f")
+  &&
+  let rec digits i =
+    i = String.length name || (name.[i] >= '0' && name.[i] <= '9' && digits (i + 1))
+  in
+  digits 2
+;;
+
 let check_name kind name (existing : string list) =
   if not (is_ident name)
   then invalid_arg (Printf.sprintf "Shader: %S is not a valid identifier" name);
@@ -178,32 +193,7 @@ let check_name kind name (existing : string list) =
   then invalid_arg (Printf.sprintf "Shader: %S is reserved" name);
   if List.mem name glsl_keywords || List.mem name wgsl_keywords
   then invalid_arg (Printf.sprintf "Shader: %S is reserved" name);
-  if
-    String.length name >= 2
-    && String.sub name 0 2 = "_l"
-    &&
-    let rec digits i =
-      i = String.length name || (name.[i] >= '0' && name.[i] <= '9' && digits (i + 1))
-    in
-    digits 2
-  then invalid_arg (Printf.sprintf "Shader: %S is reserved" name);
-  if
-    String.length name >= 2
-    && String.sub name 0 2 = "_p"
-    &&
-    let rec digits i =
-      i = String.length name || (name.[i] >= '0' && name.[i] <= '9' && digits (i + 1))
-    in
-    digits 2
-  then invalid_arg (Printf.sprintf "Shader: %S is reserved" name);
-  if
-    String.length name >= 2
-    && String.sub name 0 2 = "_f"
-    &&
-    let rec digits i =
-      i = String.length name || (name.[i] >= '0' && name.[i] <= '9' && digits (i + 1))
-    in
-    digits 2
+  if is_generated_prefix name
   then invalid_arg (Printf.sprintf "Shader: %S is reserved" name);
   if String.starts_with ~prefix:"__" name
   then invalid_arg (Printf.sprintf "Shader: %S is reserved" name);

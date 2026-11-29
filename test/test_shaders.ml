@@ -1492,6 +1492,107 @@ let test_valid_names_accepted () =
 ;;
 
 (* ------------------------------------------------------------------ *)
+(* Test cases — contract airlocks (two-party assertion pairs)          *)
+(* ------------------------------------------------------------------ *)
+
+let expect_invalid_arg f =
+  match f () with
+  | _ -> Alcotest.fail "expected Invalid_argument"
+  | exception Invalid_argument _ -> ()
+;;
+
+(* Producer-side: the façade rejects whole-array assignment at build
+   time, before any shader source is emitted. *)
+let test_array_whole_assign_rejected () =
+  let vs = Vertex.create () in
+  expect_invalid_arg (fun () ->
+    Vertex.body vs (fun _ ->
+      S.var
+        (E.array (Ty.array 2 Ty.float) [ E.float 0.; E.float 1. ])
+        (fun w -> [ S.assign w (S.read w) ])))
+;;
+
+(* Producer-side: array locals must be initialised by [E.array], not by
+   copying another array variable. *)
+let test_array_copy_init_rejected () =
+  let vs = Vertex.create () in
+  expect_invalid_arg (fun () ->
+    Vertex.body vs (fun _ ->
+      S.var
+        (E.array (Ty.array 2 Ty.float) [ E.float 0.; E.float 1. ])
+        (fun w1 -> S.var (S.read w1) (fun _w2 -> []))))
+;;
+
+(* Producer-side: the Build monad applies the same array rejection as
+   [Shader.with_*] — array types cannot appear in declarations. *)
+let test_build_decl_array_rejected () =
+  expect_invalid_arg (fun () ->
+    ignore
+      (Vertex.Build.body
+         (Vertex.Build.attribute "w" (Ty.array 2 Ty.float))
+         (fun _env _pos -> [])))
+;;
+
+(* Consumer-side: the transpile airlock rejects a helper definition
+   nested inside control flow. *)
+let test_nested_fn_def_rejected () =
+  let fb = Fragment.create () in
+  let fb, out = Fragment.output "frag_color" Ty.vec4 fb in
+  let fs =
+    Fragment.body
+      fb
+      [ S.if_
+          (E.bool true)
+          ~then_:[ Private.S.fn_def "helper" [] None [ S.return_unit ] ]
+          ~else_:[]
+      ; S.assign out (E.vec4 (E.float 0.) (E.float 0.) (E.float 0.) (E.float 1.))
+      ]
+  in
+  match Compile.pair ~backend:GLSL trivial_vertex fs with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "nested Fn_def should be rejected"
+;;
+
+(* Consumer-side: calls to undefined helpers are rejected at compile
+   time rather than emitting a call to a nonexistent function. *)
+let test_undefined_call_rejected () =
+  let fb = Fragment.create () in
+  let fb, out = Fragment.output "frag_color" Ty.vec4 fb in
+  let fs =
+    Fragment.body
+      fb
+      [ S.assign
+          out
+          (E.vec4
+             (Private.E.call Ty.float "ghost" [])
+             (E.float 0.)
+             (E.float 0.)
+             (E.float 1.))
+      ]
+  in
+  match Compile.pair ~backend:GLSL trivial_vertex fs with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "undefined helper call should be rejected"
+;;
+
+(* Consumer-side: [return] is only valid inside helper functions, not in
+   a stage body. *)
+let test_return_outside_fn_rejected () =
+  let fb = Fragment.create () in
+  let fb, out = Fragment.output "frag_color" Ty.vec4 fb in
+  let fs =
+    Fragment.body
+      fb
+      [ S.assign out (E.vec4 (E.float 0.) (E.float 0.) (E.float 0.) (E.float 1.))
+      ; S.return_unit
+      ]
+  in
+  match Compile.pair ~backend:GLSL trivial_vertex fs with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "return outside a function should be rejected"
+;;
+
+(* ------------------------------------------------------------------ *)
 (* Test cases — operator precedence                                    *)
 (* ------------------------------------------------------------------ *)
 
@@ -2138,6 +2239,29 @@ let () =
             "valid identifier names accepted"
             `Quick
             test_valid_names_accepted
+        ] )
+    ; ( "contract-airlock"
+      , [ Alcotest.test_case
+            "whole-array assign rejected"
+            `Quick
+            test_array_whole_assign_rejected
+        ; Alcotest.test_case
+            "array copy init rejected"
+            `Quick
+            test_array_copy_init_rejected
+        ; Alcotest.test_case
+            "Build decl array type rejected"
+            `Quick
+            test_build_decl_array_rejected
+        ; Alcotest.test_case "nested Fn_def rejected" `Quick test_nested_fn_def_rejected
+        ; Alcotest.test_case
+            "undefined helper call rejected"
+            `Quick
+            test_undefined_call_rejected
+        ; Alcotest.test_case
+            "return outside function rejected"
+            `Quick
+            test_return_outside_fn_rejected
         ] )
     ; ( "operator-precedence"
       , [ Alcotest.test_case

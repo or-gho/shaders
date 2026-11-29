@@ -10,7 +10,7 @@ Never hallucinate library functions or record fields. Before using any internal 
 - **Inspect installed opam library interfaces (e.g., `melange`, `reason-react`, `qcheck-core`):**
   ```bash
   opam var lib
-  # Read the .mli directly from \$(opam var lib)/<package>/<module>.mli
+  # Read the .mli directly from $(opam var lib)/<package>/<module>.mli
   ```
 - **Query types/docs via `odoc` or `merlin` (if available) or run `dune build @check`:**
   ```bash
@@ -20,13 +20,18 @@ Never hallucinate library functions or record fields. Before using any internal 
 
 ## 2. Type-Driven Design & Invariants
 - **Abstract Types in `.mli`:** Expose `type t` in `.mli` and keep constructors private inside `.ml`. Enforce preconditions through smart constructors returning `(t, error) result` or `t option`.
-- **Make Illegal States Unrepresentable:** Use algebraic data types (variants) and phantom types instead of boolean flags or string tags (`type mode = Edit | Preview`, never `is_edit : bool`).
-- **Explicit Error Handling:** Never raise exceptions (`failwith`, `Invalid_argument`) for recoverable domain errors; return `('a, error) result` and compose with `Result.bind` or `let*`.
+- **Make Illegal States Unrepresentable:** Use algebraic data types (variants) and phantom types instead of boolean flags or string tags (`type mode = Edit | Preview`, never `is_edit : bool`). The shader IR uses phantom-typed GADTs (`'a Types.t`, `'stage Stmt.stmt`) so stage/type errors are compile-time.
+- **Explicit Error Handling:** Never raise exceptions (`failwith`, `Invalid_argument`) for recoverable domain errors; return `('a, error) result` and compose with `Result.bind` or `let*`. (The shader façade uses `invalid_arg` for contract violations and `(program, error) result` for interface mismatches — follow the local convention.)
 
-## 3. Coding Style & Anti-Patterns to Avoid
+## 3. Two-Sided Contracts ("Airlocks")
+Following TigerBeetle's "It Takes Two to Contract": every `.mli` boundary documents **Preconditions** (caller obligations), **Postconditions** (callee guarantees), and **Invariants** (always-true properties), and *both sides assert*:
+- **Producer side:** smart constructors / PPX checker reject bad input with located or `invalid_arg` errors (`Shader.check_name`, `check_not_array`, `Ty.array`, `E.array` arity, PPX `raise_err`).
+- **Consumer side:** IR consumers re-validate before use (`Transpile` checks `Shader.t` decl hygiene, `Fn_def` placement, control-flow scoping, and `Call`/`Fn_apply` resolution; `Compile.pair` re-checks the varying interface).
+- Internal `assert false` is acceptable only for GADT-impossible cases (e.g., `Types.array_elem` on a non-`Array` phantom); prefer named helpers over repeated matches.
+
+## 4. Coding Style & Anti-Patterns to Avoid
 - **No Python/TypeScript Patterns:**
-  - Do not mutate variables (`ref`) unless wrapping an imperative GPU/DOM handle; prefer immutable records (`{ state with field = new_val }`) and folds.
+  - Do not mutate variables (`ref`) unless wrapping an imperative GPU/DOM handle; prefer immutable records (`{ state with field = new_val }`) and folds. (Exception: name-generation counters are scoped/reset per shader body to keep emitted sources deterministic.)
   - Do not use `Obj.magic` or `assert false` as placeholders in production `.ml` files.
 - **Keep Modules Small and Cohesive:** Prefer module functors (`module Make (Backend : BACKEND) = ...`) when sharing logic between a pure-OCaml reference model and a Melange GPU backend.
 - **Formatting:** Run `dune fmt` before finishing so `ocamlformat` formats all `.ml`, `.mli`, and `.mlx` files consistently.
-

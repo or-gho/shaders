@@ -311,11 +311,15 @@ let rec exists : type a. ('b. 'b t -> bool) -> a t -> bool =
        (children e)
 ;;
 
-(* Element type descriptor of an array type — only [Array] constructors
-   can inhabit ['a farray Types.t]. *)
-let array_elem_ty : type a. a Types.farray Types.t -> a Types.t = function
-  | Types.Array (_, e) -> e
-  | _ -> assert false
+(* Element type descriptor of an array type. *)
+let array_elem_ty : type a. a Types.farray Types.t -> a Types.t = Types.array_elem
+
+(* [is_arr_make e] is true iff [e] is an array constructor. Unlike a
+   direct match on [Arr_make], it does not unify [e]'s phantom type
+   with ['a farray], so it is safe on existentially-typed expressions. *)
+let is_arr_make : type a. a t -> bool = function
+  | Arr_make _ -> true
+  | _ -> false
 ;;
 
 (* Result type descriptor of an expression node, used by the façade to

@@ -146,6 +146,13 @@ let is_array : type a. a t -> bool = function
   | _ -> false
 ;;
 
+(* Element type descriptor of an array type — only [Array] constructors
+   can inhabit ['a farray t], so the fallback is unreachable. *)
+let array_elem : type a. a farray t -> a t = function
+  | Array (_, e) -> e
+  | _ -> assert false
+;;
+
 (* ------------------------------------------------------------------ *)
 (* Existential type wrapper + comparison helpers                       *)
 (* ------------------------------------------------------------------ *)

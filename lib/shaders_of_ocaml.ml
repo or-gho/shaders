@@ -418,20 +418,40 @@ module S = struct
   let counter = Atomic.make 0
   let fresh () = Printf.sprintf "_l%d" (Atomic.fetch_and_add counter 1 + 1)
 
+  (* Reset per shader body so emitted [_lN] names are deterministic and
+     independent of how many locals earlier shaders generated. *)
+  let reset () = Atomic.set counter 0
+
+  (* Array-typed initializers must be array constructors — whole-array
+     copies are not expressible in GLSL/WGSL. *)
+  let check_array_init init =
+    if Types.is_array (Expr.ty init) && not (Expr.is_arr_make init)
+    then invalid_arg "S.let_/S.var: array locals must be initialized with E.array"
+  ;;
+
   let let_ init k =
+    check_array_init init;
     let ty = Expr.ty init in
     let name = fresh () in
     Stmt.Let (ty, name, init) :: k (Expr.Var (ty, name))
   ;;
 
   let var init k =
+    check_array_init init;
     let ty = Expr.ty init in
     let name = fresh () in
     Stmt.Let (ty, name, init) :: k (ty, name)
   ;;
 
   let read ((ty, name) : 'a var) : 'a expr = Expr.Var (ty, name)
-  let assign v e = Stmt.Assign (v, e)
+
+  let assign ((ty, name) : 'a var) e =
+    if Types.is_array ty
+    then
+      invalid_arg "S.assign: whole-array assignment is not supported; use S.assign_index"
+    else Stmt.Assign ((ty, name), e)
+  ;;
+
   let assign_index v i e = Stmt.Assign_index (v, i, e)
   let if_ c ~then_ ~else_ = Stmt.If (c, then_, else_)
   let while_ c body = Stmt.While (c, body)
@@ -439,7 +459,13 @@ module S = struct
   let break_ = Stmt.Break
   let continue_ = Stmt.Continue
   let discard = Stmt.Discard
-  let eval e = Stmt.Expr_stmt e
+
+  let eval e =
+    if Types.is_array (Expr.ty e)
+    then invalid_arg "S.eval: array-typed expressions have no statement form"
+    else Stmt.Expr_stmt e
+  ;;
+
   let return_ e = Stmt.Return e
   let return_unit = Stmt.Return_unit
 
@@ -496,14 +522,17 @@ module Fn = struct
 
   let call_expr rty name args = Expr.Call (rty, name, args)
   let call_stmt name args = Stmt.Fn_apply (name, args)
+  let pexpr ty i = Expr.Var (ty, param i)
+  let pdecl ty i = Types.Any ty, param i
+  let rets ty = Some (Types.Any ty)
 
   let def0 name rty body k =
-    let d = decl name [] (Some (Types.Any rty)) [ Stmt.Return body ] in
+    let d = decl name [] (rets rty) [ Stmt.Return body ] in
     d :: k (fun () -> call_expr rty name [])
   ;;
 
   let def0_block name rty body k =
-    let d = decl name [] (Some (Types.Any rty)) (body ()) in
+    let d = decl name [] (rets rty) (body ()) in
     d :: k (fun () -> call_expr rty name [])
   ;;
 
@@ -513,152 +542,113 @@ module Fn = struct
   ;;
 
   let def1 name pty rty body k =
-    let p = Expr.Var (pty, param 0) in
-    let d =
-      decl name [ Types.Any pty, param 0 ] (Some (Types.Any rty)) [ Stmt.Return (body p) ]
-    in
+    let d = decl name [ pdecl pty 0 ] (rets rty) [ Stmt.Return (body (pexpr pty 0)) ] in
     d :: k (fun x -> call_expr rty name [ Expr.Pack x ])
   ;;
 
   let def1_block name pty rty body k =
-    let p = Expr.Var (pty, param 0) in
-    let d = decl name [ Types.Any pty, param 0 ] (Some (Types.Any rty)) (body p) in
+    let d = decl name [ pdecl pty 0 ] (rets rty) (body (pexpr pty 0)) in
     d :: k (fun x -> call_expr rty name [ Expr.Pack x ])
   ;;
 
   let def1_void name pty body k =
-    let p = Expr.Var (pty, param 0) in
-    let d = decl name [ Types.Any pty, param 0 ] None (body p) in
+    let d = decl name [ pdecl pty 0 ] None (body (pexpr pty 0)) in
     d :: k (fun x -> call_stmt name [ Expr.Pack x ])
   ;;
 
   let def2 name pty qty rty body k =
-    let p = Expr.Var (pty, param 0)
-    and q = Expr.Var (qty, param 1) in
     let d =
       decl
         name
-        [ Types.Any pty, param 0; Types.Any qty, param 1 ]
-        (Some (Types.Any rty))
-        [ Stmt.Return (body p q) ]
+        [ pdecl pty 0; pdecl qty 1 ]
+        (rets rty)
+        [ Stmt.Return (body (pexpr pty 0) (pexpr qty 1)) ]
     in
     d :: k (fun x y -> call_expr rty name [ Expr.Pack x; Expr.Pack y ])
   ;;
 
   let def2_block name pty qty rty body k =
-    let p = Expr.Var (pty, param 0)
-    and q = Expr.Var (qty, param 1) in
     let d =
-      decl
-        name
-        [ Types.Any pty, param 0; Types.Any qty, param 1 ]
-        (Some (Types.Any rty))
-        (body p q)
+      decl name [ pdecl pty 0; pdecl qty 1 ] (rets rty) (body (pexpr pty 0) (pexpr qty 1))
     in
     d :: k (fun x y -> call_expr rty name [ Expr.Pack x; Expr.Pack y ])
   ;;
 
   let def2_void name pty qty body k =
-    let p = Expr.Var (pty, param 0)
-    and q = Expr.Var (qty, param 1) in
     let d =
-      decl name [ Types.Any pty, param 0; Types.Any qty, param 1 ] None (body p q)
+      decl name [ pdecl pty 0; pdecl qty 1 ] None (body (pexpr pty 0) (pexpr qty 1))
     in
     d :: k (fun x y -> call_stmt name [ Expr.Pack x; Expr.Pack y ])
   ;;
 
   let def3 name pty qty sty rty body k =
-    let p = Expr.Var (pty, param 0)
-    and q = Expr.Var (qty, param 1)
-    and s = Expr.Var (sty, param 2) in
     let d =
       decl
         name
-        [ Types.Any pty, param 0; Types.Any qty, param 1; Types.Any sty, param 2 ]
-        (Some (Types.Any rty))
-        [ Stmt.Return (body p q s) ]
+        [ pdecl pty 0; pdecl qty 1; pdecl sty 2 ]
+        (rets rty)
+        [ Stmt.Return (body (pexpr pty 0) (pexpr qty 1) (pexpr sty 2)) ]
     in
     d :: k (fun x y z -> call_expr rty name [ Expr.Pack x; Expr.Pack y; Expr.Pack z ])
   ;;
 
   let def3_block name pty qty sty rty body k =
-    let p = Expr.Var (pty, param 0)
-    and q = Expr.Var (qty, param 1)
-    and s = Expr.Var (sty, param 2) in
     let d =
       decl
         name
-        [ Types.Any pty, param 0; Types.Any qty, param 1; Types.Any sty, param 2 ]
-        (Some (Types.Any rty))
-        (body p q s)
+        [ pdecl pty 0; pdecl qty 1; pdecl sty 2 ]
+        (rets rty)
+        (body (pexpr pty 0) (pexpr qty 1) (pexpr sty 2))
     in
     d :: k (fun x y z -> call_expr rty name [ Expr.Pack x; Expr.Pack y; Expr.Pack z ])
   ;;
 
   let def3_void name pty qty sty body k =
-    let p = Expr.Var (pty, param 0)
-    and q = Expr.Var (qty, param 1)
-    and s = Expr.Var (sty, param 2) in
     let d =
       decl
         name
-        [ Types.Any pty, param 0; Types.Any qty, param 1; Types.Any sty, param 2 ]
+        [ pdecl pty 0; pdecl qty 1; pdecl sty 2 ]
         None
-        (body p q s)
+        (body (pexpr pty 0) (pexpr qty 1) (pexpr sty 2))
     in
     d :: k (fun x y z -> call_stmt name [ Expr.Pack x; Expr.Pack y; Expr.Pack z ])
   ;;
 
   let def4 name aty bty cty dty rty body k =
-    let a = Expr.Var (aty, param 0)
-    and b = Expr.Var (bty, param 1)
-    and c = Expr.Var (cty, param 2)
-    and d = Expr.Var (dty, param 3) in
-    let params =
-      [ Types.Any aty, param 0
-      ; Types.Any bty, param 1
-      ; Types.Any cty, param 2
-      ; Types.Any dty, param 3
-      ]
+    let d =
+      decl
+        name
+        [ pdecl aty 0; pdecl bty 1; pdecl cty 2; pdecl dty 3 ]
+        (rets rty)
+        [ Stmt.Return (body (pexpr aty 0) (pexpr bty 1) (pexpr cty 2) (pexpr dty 3)) ]
     in
-    let dcl = decl name params (Some (Types.Any rty)) [ Stmt.Return (body a b c d) ] in
-    dcl
+    d
     :: k (fun w x y z ->
       call_expr rty name [ Expr.Pack w; Expr.Pack x; Expr.Pack y; Expr.Pack z ])
   ;;
 
   let def4_block name aty bty cty dty rty body k =
-    let a = Expr.Var (aty, param 0)
-    and b = Expr.Var (bty, param 1)
-    and c = Expr.Var (cty, param 2)
-    and d = Expr.Var (dty, param 3) in
-    let params =
-      [ Types.Any aty, param 0
-      ; Types.Any bty, param 1
-      ; Types.Any cty, param 2
-      ; Types.Any dty, param 3
-      ]
+    let d =
+      decl
+        name
+        [ pdecl aty 0; pdecl bty 1; pdecl cty 2; pdecl dty 3 ]
+        (rets rty)
+        (body (pexpr aty 0) (pexpr bty 1) (pexpr cty 2) (pexpr dty 3))
     in
-    let dcl = decl name params (Some (Types.Any rty)) (body a b c d) in
-    dcl
+    d
     :: k (fun w x y z ->
       call_expr rty name [ Expr.Pack w; Expr.Pack x; Expr.Pack y; Expr.Pack z ])
   ;;
 
   let def4_void name aty bty cty dty body k =
-    let a = Expr.Var (aty, param 0)
-    and b = Expr.Var (bty, param 1)
-    and c = Expr.Var (cty, param 2)
-    and d = Expr.Var (dty, param 3) in
-    let params =
-      [ Types.Any aty, param 0
-      ; Types.Any bty, param 1
-      ; Types.Any cty, param 2
-      ; Types.Any dty, param 3
-      ]
+    let d =
+      decl
+        name
+        [ pdecl aty 0; pdecl bty 1; pdecl cty 2; pdecl dty 3 ]
+        None
+        (body (pexpr aty 0) (pexpr bty 1) (pexpr cty 2) (pexpr dty 3))
     in
-    let dcl = decl name params None (body a b c d) in
-    dcl
+    d
     :: k (fun w x y z ->
       call_stmt name [ Expr.Pack w; Expr.Pack x; Expr.Pack y; Expr.Pack z ])
   ;;
@@ -703,7 +693,10 @@ module BuildM = struct
       s
   ;;
 
-  let check kind name s = Shader.check_name kind name (names s)
+  let check kind name (Types.Any ty) s =
+    if Types.is_array ty then invalid_arg "arrays are only supported for local variables";
+    Shader.check_name kind name (names s)
+  ;;
 
   let partition decls =
     let attrs, unifs, varys, outs =
@@ -739,7 +732,11 @@ module Vertex = struct
   ;;
 
   let varying name ty builder = Shader.with_varying name ty builder
-  let body builder main = Shader.vertex_body builder (fun pos -> main pos)
+
+  let body builder main =
+    S.reset ();
+    Shader.vertex_body builder (fun pos -> main pos)
+  ;;
 
   module Build = struct
     type 'a t = 'a BuildM.t
@@ -749,17 +746,17 @@ module Vertex = struct
     let return = BuildM.return
 
     let attribute name ty s =
-      BuildM.check "attribute" name s;
+      BuildM.check "attribute" name (Types.Any ty) s;
       Expr.Var (ty, name), BuildM.BAttr (Types.Any ty, name) :: s
     ;;
 
     let uniform name ty s =
-      BuildM.check "uniform" name s;
+      BuildM.check "uniform" name (Types.Any ty) s;
       Expr.Var (ty, name), BuildM.BUnif (Types.Any ty, name) :: s
     ;;
 
     let varying name ty s =
-      BuildM.check "varying" name s;
+      BuildM.check "varying" name (Types.Any ty) s;
       { vname = name; vty = ty }, BuildM.BVary (Types.Any ty, name) :: s
     ;;
 
@@ -770,6 +767,7 @@ module Vertex = struct
     ;;
 
     let body prog main =
+      S.reset ();
       let env, decls = prog [] in
       let attrs, unifs, varys, _ = BuildM.partition (List.rev decls) in
       let glpos : vec4 Stmt.ref_ = Types.Vec4, "gl_Position" in
@@ -800,7 +798,11 @@ module Fragment = struct
   ;;
 
   let output = Shader.with_output
-  let body = Shader.fragment_body
+
+  let body builder main =
+    S.reset ();
+    Shader.fragment_body builder main
+  ;;
 
   module Build = struct
     type 'a t = 'a BuildM.t
@@ -810,21 +812,22 @@ module Fragment = struct
     let return = BuildM.return
 
     let uniform name ty s =
-      BuildM.check "uniform" name s;
+      BuildM.check "uniform" name (Types.Any ty) s;
       Expr.Var (ty, name), BuildM.BUnif (Types.Any ty, name) :: s
     ;;
 
     let varying (v : 'a varying) s =
-      BuildM.check "varying" v.vname s;
+      BuildM.check "varying" v.vname (Types.Any v.vty) s;
       Expr.Var (v.vty, v.vname), BuildM.BVary (Types.Any v.vty, v.vname) :: s
     ;;
 
     let output name ty s =
-      BuildM.check "output" name s;
+      BuildM.check "output" name (Types.Any ty) s;
       (ty, name), BuildM.BOut (Types.Any ty, name) :: s
     ;;
 
     let body prog main =
+      S.reset ();
       let env, decls = prog [] in
       let _, unifs, varys, outs = BuildM.partition (List.rev decls) in
       ( env

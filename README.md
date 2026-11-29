@@ -6,8 +6,8 @@ Instead of maintaining raw GLSL or WGSL strings that only fail at runtime, you d
 
 You can author shaders in two ways:
 
-1. **Typed Builder eDSL:** Call functions such as `Vertex.Build.body`, `E.mat4_mul_vec4`, and `S.assign`. Inputs (`attribute`, `uniform`, fragment `varying`) are read-only `'a expr` handles, while outputs and locals are writable `'a var` handles. The `Vertex.Build` / `Fragment.Build` state monads add `let*`/`let+`/`return` sequencing, `S.Syntax` `let*`/`<--` statement syntax, scoped math modules (`E.F`, `E.V2`, `E.V3`, `E.V4`), and type-linked `'a varying` handles that carry a varying's name *and* type from the vertex stage to the fragment stage so they cannot drift.
-2. **PPX Syntax (`[%shader.vertex]` / `[%shader.fragment]`):** Write clean C-like shader syntax inside `{| ... |}` — local declarations, `for`/`while` loops with `break`/`continue`, compound assigns (`+=`, `-=`, `*=`, `/=`), `++`/`--`, helper functions, splats, and the full operator set. The PPX parses and type-checks it at compile time with exact payload-relative line/column diagnostics.
+1. **Typed Builder eDSL:** Call functions such as `Vertex.Build.body`, `E.mat4_mul_vec4`, and `S.assign`. Inputs (`attribute`, `uniform`, fragment `varying`) are read-only `'a expr` handles, while outputs and locals are writable `'a var` handles. The `Vertex.Build` / `Fragment.Build` state monads add `let*`/`let+`/`return` sequencing, `S.Syntax` `let*`/`<--` statement syntax, scoped math modules (`E.F`, `E.V2`, `E.V3`, `E.V4`), and type-linked `'a varying` handles that carry a varying's name *and* type from the vertex stage to the fragment stage so they cannot drift, and fixed-size local arrays via `Ty.array` / `E.array` / `E.index` / `S.assign_index`.
+2. **PPX Syntax (`[%shader.vertex]` / `[%shader.fragment]`):** Write clean C-like shader syntax inside `{| ... |}` — local declarations including fixed-size arrays (`float w[4] = float[4](...)`), `for`/`while` loops with `break`/`continue`, compound assigns (`+=`, `-=`, `*=`, `/=`) on variables, swizzles, and swizzle writes (`v.xy = ...`, `v.rgb *= 0.5`, `v.x++`), `++`/`--`, helper functions, splats, and the full operator set. The PPX parses and type-checks it at compile time with exact payload-relative line/column diagnostics.
 
 Both forms lower to the exact same internal AST and emit identical `GLSL`, `GLSL_ES`, and `WGSL` code.
 
@@ -114,16 +114,23 @@ let fragment_shader =
        uniform u_time      : float;
        float pulse(float t) { return 0.8 + 0.2 * sin(t); }
        void {
+         float wts[2] = float[2](1.0, 0.5);
          vec3 tint = vec3(1.0) * pulse(u_time);
          for (int i = 0; i < 2; i++) {
-           tint += v_color * 0.05;
+           tint += v_color * wts[i] * 0.05;
          }
+         tint.rgb *= 0.9;
          frag_color = vec4(tint, 1.0);
        } |}]
 ```
 
 The PPX supports C-like bodies: type-first locals (`vec3 tint = ...`),
-reassignment, compound assigns (`+=`, `-=`, `*=`, `/=`), `++`/`--`,
+fixed-size local arrays (`float wts[2] = float[2](1.0, 0.5)` with `w[i]`
+reads, `w[i] = e`, `w[i] op= e`, and `w[i]++`/`--`; locals only, `int`
+indices, no nested arrays), reassignment, compound assigns (`+=`, `-=`,
+`*=`, `/=`), `++`/`--`, swizzle writes (`v.xy = ...`, `v.rgb *= 0.5`,
+`v.x++` — lowered via a temporary snapshot plus whole-vector rebuild
+because WGSL forbids swizzle assignment),
 `for`/`while` loops with `break`/`continue`, `if`/`else`, `discard`,
 top-level helper functions with `return`, vector splats (`vec3(s)`),
 swizzles, and the full arithmetic/comparison/logical operator set.
@@ -207,8 +214,8 @@ To use the PPX in your own Dune project:
 Remaining gaps discovered while authoring the web scenes:
 
 - **Helper functions cannot read stage inputs:** Varyings, attributes, fragment outputs, `frag_coord()`, and `gl_Position` are `main`-scope only; helpers must receive them as parameters. Uniforms, parameters, locals, and builtins are allowed inside helpers. `break`/`continue` are likewise rejected inside helpers (GLSL forbids them in functions).
-- **Swizzle writes are unsupported:** `v.xy = ...` is not expressible; assign whole vectors or use component constructors.
-- **No structs or fixed-size arrays:** Multi-light lists and skeletal palettes must be unrolled or passed as wide vectors; `T[N]` arrays and user-defined records are not in the IR.
+- **Fixed-size arrays are locals-only:** `Ty.array`/`float w[N]` work for function-local variables (scalar, vector, and matrix elements; `int` indices); uniforms, attributes, varyings, outputs, and helper parameters/returns reject array types. Multi-light lists and skeletal palettes still cannot live in uniform/storage buffers.
+- **No user-defined structs:** Records must be flattened into separate varyings/uniforms or wide vectors; `T[N]` arrays exist but only as locals.
 - **`for` headers require a declaration:** `for (i = 0; ...)` on an existing variable is rejected — write `for (int i = 0; ...)`.
 - **Sampler types:** The PPX recognizes only `sampler2D`; `samplerCube`, `sampler3D`, and shadow samplers require the builder API.
 - **Matrix vertex attributes are GLSL-only:** WGSL entry points accept only scalar/vector inputs, so `mat2`/`mat3`/`mat4` attributes cannot be used with the WGSL backend (they would need column-vector decomposition). Locations are still assigned consistently for GLSL and reflection.
@@ -234,8 +241,10 @@ Remaining gaps discovered while authoring the web scenes:
 - [x] **Scoped Math Modules (`E.F`, `E.V2`, `E.V3`, `E.V4`):** GLSL-like `+ - * / ~-` operators (plus vec `*.`/`/.` scalar scaling) and per-domain `min`/`max`/`clamp`/`mix`/`splat`/`dot`/`normalize`/`length` — `cross` for `V3`, `abs`/`floor`/`fract`/`smoothstep` for `F` — including component-wise vector `min`/`max`/`clamp`/`mix` (12 new IR constructors).
 - [x] **Monadic Stage Builders & Type-Linked Varyings:** `Vertex.Build` / `Fragment.Build` state monads (`let*`/`let+`/`return`), `S.Syntax` `let*`/`let+`/`>>=`/`<--`/`!.`, `'a varying` handles shared between stages so varying name+type cannot drift, and `Vertex.Build.( <-- )` writes.
 - [ ] **Additional Built-In Stage Inputs:** Expose `gl_VertexID`, `gl_InstanceID`, and `gl_FrontFacing`.
-- [ ] **Custom Structs & Fixed-Size Arrays:** User-defined record structs and `T[N]` arrays for multi-light loops and skeletal skinning.
-- [ ] **Swizzle Writes & Assign-Form `for`:** `v.xy = ...` targets and `for (i = 0; ...)` headers on existing variables.
+- [x] **Swizzle Writes:** `v.<mask> = e`, `v.<mask> op= e`, and `v.x++`/`--` on float `vec2`/`vec3`/`vec4` locals, outputs, and `gl_Position` — unique-component masks enforced, lowered via temporary snapshot + whole-vector reconstruction for WGSL compatibility.
+- [x] **Fixed-Size Local Arrays:** `Ty.array`/`E.array`/`E.index`/`S.assign_index` in the eDSL and `T name[N] = T[N](...)`, `w[i]`, `w[i] = e`, `w[i] op= e`, `w[i]++`/`--` in the PPX — GLSL `T name[N]` and WGSL `array<T, N>` emission on all three backends.
+- [ ] **Custom Structs:** User-defined record structs for multi-light loops and skeletal skinning.
+- [ ] **Assign-Form `for`:** `for (i = 0; ...)` headers on existing variables.
 
 ### Phase 2: Modern GPU Resource & Memory Model
 - [x] **Host Interface Reflection on `program`:** Return typed attribute locations and uniform stage/type records; the WebGL2 harness validates active GPU types and resolves bindings from metadata.

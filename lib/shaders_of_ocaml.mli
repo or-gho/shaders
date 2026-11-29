@@ -424,15 +424,28 @@ end
 module S : sig
   (** [let_ init k] declares an immutable local initialised to [init];
         the type is inferred from [init]. [k] receives the bound
-        expression directly — no {!read} needed. *)
+        expression directly — no {!read} needed.
+
+        {i Invariant} Array-typed [init] must be built with {!E.array};
+        whole-array copies are not expressible in GLSL/WGSL and raise
+        [Invalid_argument]. Local names are generated as [_lN] per shader
+        body — users cannot choose them. *)
   val let_ : 'a expr -> ('a expr -> 'stage block) -> 'stage block
 
   (** [var init k] declares a mutable local initialised to [init];
         the type is inferred from [init]. [k] receives the variable
-        handle for {!read}/{!assign} (or {!for_}). *)
+        handle for {!read}/{!assign} (or {!for_}).
+
+        {i Invariant} Same array-initializer rule as {!let_}. *)
   val var : 'a expr -> ('a var -> 'stage block) -> 'stage block
 
   val read : 'a var -> 'a expr
+
+  (** [assign v e] writes [e] to mutable variable [v].
+
+        {i Precondition} [v] must not be array-typed — GLSL/WGSL have no
+        whole-array assignment; use {!assign_index} per element.
+        Violations raise [Invalid_argument]. *)
   val assign : 'a var -> 'a expr -> 'stage stmt
 
   (** [assign_index a i e] writes [e] to element [i] of the mutable array
@@ -639,17 +652,30 @@ module Private : sig
   module E : sig
     type packed_expr
 
+    (** {i Contract} [call]'s [ty] argument must be the same descriptor the
+          matching {!S.fn_def} declares as its return type; a mismatch
+          produces a wrongly-typed ['r expr] and fails later at compile
+          time. Helper names must be unique and valid shader identifiers. *)
     val pack : 'a expr -> packed_expr
+
     val call : 'r ty -> string -> packed_expr list -> 'r expr
 
-    (** [param ty name] reads a function parameter by name. *)
+    (** [param ty name] reads a function parameter by name. [name] must be
+          one of the canonical [_pN] names declared by {!S.fn_def}. *)
     val param : 'a ty -> string -> 'a expr
   end
 
   module S : sig
     (** [fn_def name params ret body] declares a top-level helper
           function. [params] pairs each parameter's type with its shader
-          name; [ret] is [None] for [void]. *)
+          name; [ret] is [None] for [void].
+
+          {i Contract} [name] must be a unique, valid shader identifier
+          (not a GLSL/WGSL keyword, not [_gl_]/[__]/[_lN]/[_pN]/[_fN]
+          prefixed). Parameter names must likewise be valid and unique
+          within the function; parameter and return types must not be
+          arrays. Definitions must appear at the top level of a shader
+          body — nesting inside control flow is rejected at compile time. *)
     val fn_def
       :  string
       -> (any_typ * string) list
@@ -658,7 +684,9 @@ module Private : sig
       -> 'stage stmt
 
     (** [mkvar ty name] builds a raw variable reference by shader name.
-          Used by the PPX for canonical for-loop variables. *)
+          Used by the PPX for canonical for-loop variables; [name] must be
+          a generated [_lN]/[_fN]-style name that cannot collide with user
+          declarations. *)
     val mkvar : 'a ty -> string -> 'a var
 
     (** [fcall name args] calls a [void] helper as a statement. *)
@@ -818,7 +846,16 @@ module Compile : sig
   (** Generates a vertex and fragment program. The varying types are checked
         by the type system. Uniform types and varying names are checked at
         compile time, and mismatches are reported as {!Interface_mismatch}.
-        The default backend is [GLSL]. *)
+        The default backend is [GLSL].
+
+        {i Invariant} Both shaders are validated at this boundary
+        (declaration uniqueness/validity, stage structure, top-level
+        helper placement, control-flow placement, call targets) —
+        malformed IR is rejected with [Invalid_argument] rather than
+        emitting broken shader source. [program.bindings] is the single
+        source of truth for WGSL uniform layout: it is computed by the
+        same [Transpile.Layout] pass that emits the [@group]/[@binding]
+        headers, so reflection and emitted code cannot diverge. *)
   val pair
     :  ?backend:backend
     -> (vertex_stage, 'vi, 'v, unit) shader
