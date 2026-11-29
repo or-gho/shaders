@@ -2,7 +2,8 @@
  (name test_shaders)
  (modules test_shaders)
  (libraries shaders_of_ocaml alcotest qcheck)
- (preprocess (pps shaders_of_ocaml.ppx)))
+ (preprocess
+  (pps shaders_of_ocaml.ppx)))
 
 (executable
  (name ppx_cli)

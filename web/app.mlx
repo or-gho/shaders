@@ -1,0 +1,97 @@
+open Webapi.Dom
+
+[@@react.component]
+let make () =
+  let canvas_ref = React.useRef Js.Nullable.null in
+  let (status, set_status) = React.useState (fun () -> "Initializing...") in
+  let (angle, set_angle) = React.useState (fun () -> 0.5) in
+  let (scene_name, set_scene_name) = React.useState (fun () -> "cube") in
+  let scene_ref = React.useRef "cube" in
+  let rotation_label = "Rotation: " ^ Js.Float.toFixed ~digits:2 angle in
+  let rotation_el = React.string rotation_label in
+  let angle_value = Js.Float.toString angle in
+  let status_el = React.string status in
+  let scene_label = React.string "Scene" in
+  let cube_label = React.string "Color cube" in
+  let lighting_label = React.string "Blinn-Phong lighting" in
+  let procedural_label = React.string "Derivative grid" in
+
+  let render_frame angle =
+    match Js.Nullable.toOption canvas_ref.current with
+    | None -> failwith "Canvas is not ready"
+    | Some el ->
+      (match Js.Nullable.toOption (Gl_herness.get_webgl2 el) with
+       | None -> failwith "WebGL2 unavailable"
+       | Some gl ->
+         let (r, g, b, a) =
+           Scene.render_frame gl ~scene:(Scene.scene_of_string scene_ref.current)
+             ~width:640 ~height:480 ~angle ~time:angle
+         in
+         Printf.sprintf "%d,%d,%d,%d" r g b a)
+  in
+  let render_webgpu_frame scene_name angle =
+    Scene.render_frame_webgpu ~scene:(Scene.scene_of_string scene_name) ~angle ~time:angle
+  in
+  let render_and_update_status angle =
+    try
+      let rgba = render_frame angle in
+      set_status (fun _ -> "WebGL2 active — center pixel rgba(" ^ rgba ^ ")")
+    with
+    | Failure msg -> set_status (fun _ -> msg)
+    | _ -> set_status (fun _ -> "render error")
+  in
+
+  let on_angle_change e =
+    match Js.Json.decodeString ((React.Event.Form.target e)##value) with
+    | Some v -> set_angle (fun _ -> Js.Float.fromString v)
+    | None -> ()
+  in
+  let on_scene_change e =
+    match Js.Json.decodeString ((React.Event.Form.target e)##value) with
+    | Some v ->
+      scene_ref.current <- v;
+      set_scene_name (fun _ -> v);
+      render_and_update_status angle
+    | None -> ()
+  in
+
+  React.useEffect1
+    (fun () ->
+       Gl_herness.expose_render_frame render_frame;
+       Gl_herness.set_window_property window "__renderFrameWebGPU" render_webgpu_frame;
+       render_and_update_status angle;
+       None)
+    [|angle|];
+
+  <div className="studio">
+    <div className="controls">
+      <label>
+        scene_label
+        <select id="scene" value=scene_name onChange=on_scene_change>
+          <option value="cube">cube_label</option>
+          <option value="lighting">lighting_label</option>
+          <option value="procedural">procedural_label</option>
+        </select>
+      </label>
+      <label>
+        rotation_el
+        <input
+          type_="range"
+          min="0.0"
+          max="6.28"
+          step=0.05
+          value=angle_value
+          onChange=on_angle_change
+        />
+      </label>
+      <pre id="status">status_el</pre>
+    </div>
+    <canvas ref=(ReactDOM.Ref.domRef canvas_ref) width="640" height="480" />
+  </div>
+
+let () =
+  match Document.getElementById "root" document with
+  | Some root_el ->
+    let root = ReactDOM.Client.createRoot root_el in
+    ReactDOM.Client.render root (React.createElement make ())
+  | None -> ()

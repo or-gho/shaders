@@ -125,6 +125,18 @@ dune runtest                # Run Alcotest, QCheck fuzzing (naga + glslang), and
 dune exec shaders_of_ocaml  # Run the interactive OpenGL 3.3 demo
 ```
 
+### Browser WebGL2 / WebGPU Testbed
+
+The Melange app in `web/` provides selectable color-cube, Blinn-Phong, and derivative-grid scenes, with each shader authored using `[%shader.vertex]` / `[%shader.fragment]`. The Playwright check exercises both the GLSL ES WebGL2 path and the WGSL WebGPU path:
+
+```sh
+npm install
+npx playwright install chromium
+npm run web:test
+```
+
+On Linux, install Chromium's system libraries with `npx playwright install-deps chromium` when needed. `npm run web:dev` serves the testbed at `http://localhost:8000`. Playwright enables WebGPU and uses software GPU backends, requiring no physical GPU; it asserts successful shader compilation, no browser errors, and angle-dependent center pixels for all scenes in both backends.
+
 To use the PPX in your own Dune project:
 
 ```dune
@@ -144,17 +156,20 @@ To use the PPX in your own Dune project:
 - [x] **Typed eDSL Core (`Ty`, `E`, `S`, `Vertex`, `Fragment`):** Phantom-typed expressions, read-only inputs (`'a expr`) vs. writable variables (`'a var`), and stage-safe `S.discard` (`'stage stmt`).
 - [x] **Triple-Target Transpilation:** Emit desktop `GLSL` (`#version 330 core`), WebGL2 `GLSL_ES` (`#version 300 es`), and WebGPU `WGSL` from one AST.
 - [x] **WebGPU Resource & Type Safety:** Automatic `@group(0)` / `@group(1)` binding separation, `bool` uniform `u32 != 0u` lowering, concrete `f`-suffixed literals, and WGSL/GLSL keyword guards.
-- [x] **PPX Extension (`[%shader.vertex]` & `[%shader.fragment]`):** Compile-time parsing, type checking, builder parity, and payload-relative line/column error spans.
+- [x] **Fragment Coordinates & Derivatives:** Typed `E.frag_coord`, `E.dpdx_f`, `E.dpdy_f`, and `E.fwidth_f` expressions with GLSL, GLSL ES, and WGSL lowering.
+- [x] **PPX Extension (`[%shader.vertex]` & `[%shader.fragment]`):** Compile-time parsing, type checking, builder parity, payload-relative diagnostics, scalar-vector multiplication, swizzles, implicit `frag_color`, conditionals, and fragment discard.
 - [x] **Compiler Verification Suite:** `Alcotest` unit tests, 120-seed `QCheck` property fuzzing verified by both `naga` and `glslangValidator`, and `ppx_errors.t` cram snapshots.
+- [x] **Headless WebGL2 + WebGPU Testbed:** Playwright verifies cube, lighting, and derivative scenes compile and produce angle-dependent pixels in both GLSL ES and WGSL.
 
 ### Phase 1: Complete Language Expressiveness
 - [ ] **User-Defined Helper Functions (`Fn`):** Reusable top-level functions with transitive dependency emission so complex lighting/tone-mapping logic stays modular.
-- [ ] **PPX Control Flow & Swizzles:** Support local `let` bindings, `if`/`else`, `for`/`while` loops, `.xy`/`.xyz` swizzles, and component-wise `vec3 * vec3` inside `[%shader.*]`.
-- [ ] **Built-In Stage Inputs & Derivatives:** Expose `gl_VertexID`, `gl_InstanceID`, `gl_FragCoord`, `gl_FrontFacing`, and screen-space derivatives (`dpdx`, `dpdy`, `fwidth`).
+- [ ] **PPX Local Bindings & Loops:** Support local `let` bindings, `for`/`while` loops, and component-wise `vec3 * vec3` inside `[%shader.*]`.
+- [ ] **Additional Built-In Stage Inputs:** Expose `gl_VertexID`, `gl_InstanceID`, and `gl_FrontFacing`.
 - [ ] **Custom Structs & Fixed-Size Arrays:** User-defined record structs and `T[N]` arrays for multi-light loops and skeletal skinning.
 
 ### Phase 2: Modern GPU Resource & Memory Model
-- [ ] **Host Reflection Metadata on `program`:** Return structured attribute locations, uniform types, and `@group`/`@binding` descriptors alongside compiled source strings for zero-boilerplate WebGPU/WebGL2 binding.
+- [x] **Host Interface Reflection on `program`:** Return typed attribute locations and uniform stage/type records; the WebGL2 harness validates active GPU types and resolves bindings from metadata.
+- [ ] **Explicit WGSL Resource Layout Metadata:** Expose `@group`/`@binding` and uniform-buffer member offsets for general-purpose WebGPU binding.
 - [ ] **Uniform Buffers (UBOs) & Storage Buffers (SSBOs):** Shared per-frame camera/scene blocks with automatic `std140`/`std430` memory layout alignment.
 - [ ] **Compute Shaders (`Compute` Stage):** `@compute @workgroup_size(...)`, read/write storage buffers, barriers, and atomics for particle simulations and post-processing.
 

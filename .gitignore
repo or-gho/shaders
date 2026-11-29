@@ -13,8 +13,16 @@ _build/
 *.o
 *.a
 
-# Editor / local tooling
+# Editor & local VCS / agent session state
 .merlin
+.devin/
+.jj/
 
 # Local opam switch
-_opam
+_opam/
+
+# Melange / Node / Browser test artifacts (when added)
+node_modules/
+dist/
+playwright-report/
+test-results/

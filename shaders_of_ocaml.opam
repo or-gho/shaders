@@ -5,6 +5,11 @@ depends: [
   "dune" {>= "3.24"}
   "alcotest" {with-test}
   "qcheck" {with-test}
+  "melange" {with-dev-setup}
+  "mlx" {with-dev-setup}
+  "reason-react" {with-dev-setup}
+  "reason-react-ppx" {with-dev-setup}
+  "melange-webapi" {with-dev-setup}
   "odoc" {with-doc}
 ]
 build: [

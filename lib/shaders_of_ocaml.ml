@@ -37,10 +37,128 @@ type backend = Transpile.backend =
   | GLSL_ES
   | WGSL
 
+type shader_type =
+  | Float
+  | Int
+  | UInt
+  | Bool
+  | Vec2
+  | Vec3
+  | Vec4
+  | IVec2
+  | IVec3
+  | IVec4
+  | UVec2
+  | UVec3
+  | UVec4
+  | BVec2
+  | BVec3
+  | BVec4
+  | Mat2
+  | Mat3
+  | Mat4
+  | Sampler2d
+  | Sampler3d
+  | Sampler_cube
+  | Sampler2d_array
+  | Sampler2d_shadow
+  | Isampler2d
+  | Usampler2d
+
+type attribute =
+  { attribute_name : string
+  ; attribute_type : shader_type
+  ; location : int
+  }
+
+type shader_stage =
+  | Vertex_stage
+  | Fragment_stage
+
+type uniform =
+  { uniform_name : string
+  ; uniform_type : shader_type
+  ; stages : shader_stage list
+  }
+
 type program =
   { vertex : string
   ; fragment : string
+  ; attributes : attribute list
+  ; uniforms : uniform list
   }
+
+let reflection_type (Shader.Any ty) =
+  match ty with
+  | Types.Float -> Float
+  | Types.Int -> Int
+  | Types.UInt -> UInt
+  | Types.Bool -> Bool
+  | Types.Vec2 -> Vec2
+  | Types.Vec3 -> Vec3
+  | Types.Vec4 -> Vec4
+  | Types.IVec2 -> IVec2
+  | Types.IVec3 -> IVec3
+  | Types.IVec4 -> IVec4
+  | Types.UVec2 -> UVec2
+  | Types.UVec3 -> UVec3
+  | Types.UVec4 -> UVec4
+  | Types.BVec2 -> BVec2
+  | Types.BVec3 -> BVec3
+  | Types.BVec4 -> BVec4
+  | Types.Mat2 -> Mat2
+  | Types.Mat3 -> Mat3
+  | Types.Mat4 -> Mat4
+  | Types.Sampler2D -> Sampler2d
+  | Types.Sampler3D -> Sampler3d
+  | Types.SamplerCube -> Sampler_cube
+  | Types.Sampler2DArray -> Sampler2d_array
+  | Types.Sampler2DShadow -> Sampler2d_shadow
+  | Types.ISampler2D -> Isampler2d
+  | Types.USampler2D -> Usampler2d
+;;
+
+let attribute_location_width = function
+  | Mat2 -> 2
+  | Mat3 -> 3
+  | Mat4 -> 4
+  | _ -> 1
+;;
+
+let reflect_attributes attrs =
+  let next_location = ref 0 in
+  List.map
+    (fun (typ, name) ->
+       let ty = reflection_type typ in
+       let attribute =
+         { attribute_name = name; attribute_type = ty; location = !next_location }
+       in
+       next_location := !next_location + attribute_location_width ty;
+       attribute)
+    attrs
+;;
+
+let reflect_uniforms vertex fragment =
+  let add_stage stage uniforms (typ, name) =
+    match List.find_opt (fun uniform -> uniform.uniform_name = name) uniforms with
+    | None ->
+      uniforms
+      @ [ { uniform_name = name; uniform_type = reflection_type typ; stages = [ stage ] }
+        ]
+    | Some _ ->
+      List.map
+        (fun uniform ->
+           if uniform.uniform_name = name && not (List.mem stage uniform.stages)
+           then { uniform with stages = uniform.stages @ [ stage ] }
+           else uniform)
+        uniforms
+  in
+  let add_declarations stage uniforms declarations =
+    List.fold_left (add_stage stage) uniforms declarations
+  in
+  let with_vertex = add_declarations Vertex_stage [] vertex in
+  add_declarations Fragment_stage with_vertex fragment
+;;
 
 type error = Interface_mismatch of string
 
@@ -88,6 +206,7 @@ module E = struct
   let int x = Expr.Int_const x
   let uint x = Expr.UInt_const x
   let bool x = Expr.Bool_const x
+  let frag_coord () = Expr.Frag_coord
   let add_f a b = Expr.Fadd (a, b)
   let sub_f a b = Expr.Fsub (a, b)
   let mul_f a b = Expr.Fmul (a, b)
@@ -136,6 +255,9 @@ module E = struct
   let normalize3 v = Expr.Normalize_v3 v
   let distance3 a b = Expr.Distance_v3 (a, b)
   let reflect3 a b = Expr.Reflect_v3 (a, b)
+  let dpdx_f x = Expr.Dpdx_f x
+  let dpdy_f x = Expr.Dpdy_f x
+  let fwidth_f x = Expr.Fwidth_f x
   let mat4_mul_vec4 m v = Expr.Mat4_mul_vec4 (m, v)
   let abs_f x = Expr.Abs_f x
   let floor_f x = Expr.Floor x
@@ -160,10 +282,7 @@ end
 (* ---- Statements ---- *)
 module S = struct
   let counter = Atomic.make 0
-
-  let fresh () =
-    Printf.sprintf "_l%d" (Atomic.fetch_and_add counter 1 + 1)
-  ;;
+  let fresh () = Printf.sprintf "_l%d" (Atomic.fetch_and_add counter 1 + 1)
 
   let let_ ty init k =
     let name = fresh () in
@@ -185,14 +304,17 @@ end
 module Vertex = struct
   let create = Shader.create_vertex
   let as_expr (ty, name) = Expr.Var (ty, name)
+
   let attribute name ty builder =
     let builder, var = Shader.with_attribute name ty builder in
     builder, as_expr var
   ;;
+
   let uniform name ty builder =
     let builder, var = Shader.with_uniform name ty builder in
     builder, as_expr var
   ;;
+
   let varying name ty builder = Shader.with_varying name ty builder
   let body builder main = Shader.vertex_body builder (fun pos -> main pos)
 end
@@ -200,14 +322,17 @@ end
 module Fragment = struct
   let create = Shader.create_fragment
   let as_expr (ty, name) = Expr.Var (ty, name)
+
   let uniform name ty builder =
     let builder, var = Shader.with_uniform name ty builder in
     builder, as_expr var
   ;;
+
   let varying name ty builder =
     let builder, var = Shader.with_varying name ty builder in
     builder, as_expr var
   ;;
+
   let output = Shader.with_output
   let body = Shader.fragment_body
 end
@@ -216,7 +341,13 @@ end
 module Compile = struct
   let pair ?(backend = GLSL) vs fs =
     match Transpile.compile_pair backend vs fs with
-    | Ok (vertex, fragment) -> Ok { vertex; fragment }
+    | Ok (vertex, fragment) ->
+      Ok
+        { vertex
+        ; fragment
+        ; attributes = reflect_attributes vs.Shader.attrs
+        ; uniforms = reflect_uniforms vs.Shader.unifs fs.Shader.unifs
+        }
     | Error msg -> Error (Interface_mismatch msg)
   ;;
 end

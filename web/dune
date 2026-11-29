@@ -1,0 +1,14 @@
+(melange.emit
+ (target output)
+ (alias web)
+ (libraries shaders_of_ocaml reason-react melange-webapi)
+ (preprocess
+  (pps melange.ppx reason-react-ppx shaders_ppx))
+ (module_systems esm))
+
+(rule
+ (alias web)
+ (deps site/index.html)
+ (targets index.html)
+ (action
+  (copy %{deps} %{targets})))

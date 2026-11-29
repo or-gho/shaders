@@ -1,5 +1,4 @@
 open Shaders_utils
-open Types
 open Shader
 
 (* ================================================================== *)
@@ -34,9 +33,9 @@ let p_mul = 8
 let p_unary = 9
 let p_post = 10
 let paren ~prec ~min_prec s = if prec < min_prec then "(" ^ s ^ ")" else s
+
 (* avoid emitting "--x" which GLSL lexes as decrement *)
-let unary_minus_guard s =
-  if String.length s > 0 && s.[0] = '-' then " " ^ s else s
+let unary_minus_guard s = if String.length s > 0 && s.[0] = '-' then " " ^ s else s
 let filter_varys varys = List.filter (fun (_, name) -> name <> "gl_Position") varys
 
 (* ================================================================== *)
@@ -53,24 +52,29 @@ module Glsl = struct
     | Expr.UInt_const i -> string_of_int i ^ "u"
     | Expr.Bool_const b -> if b then "true" else "false"
     | Expr.Var (_, name) -> name
-    | Expr.Fadd (a, b) -> paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
+    | Expr.Frag_coord -> "gl_FragCoord"
+    | Expr.Dpdx_f a -> "dFdx(" ^ go p_low a ^ ")"
+    | Expr.Dpdy_f a -> "dFdy(" ^ go p_low a ^ ")"
+    | Expr.Fwidth_f a -> "fwidth(" ^ go p_low a ^ ")"
+    | Expr.Fadd (a, b) ->
+      paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
     | Expr.Fsub (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
-    | Expr.Fmul (a, b) -> paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+    | Expr.Fmul (a, b) ->
+      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
     | Expr.Fdiv (a, b) ->
       paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
     | Expr.Fneg a ->
-      paren ~prec:p_unary ~min_prec
-        ("-" ^ unary_minus_guard (go (p_unary + 1) a))
+      paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
     | Expr.Iadd (a, b) -> paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go p_add b)
     | Expr.Isub (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
-    | Expr.Imul (a, b) -> paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+    | Expr.Imul (a, b) ->
+      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
     | Expr.Idiv (a, b) ->
       paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
     | Expr.Ineg a ->
-      paren ~prec:p_unary ~min_prec
-        ("-" ^ unary_minus_guard (go (p_unary + 1) a))
+      paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
     | Expr.Flt (a, b) ->
       paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " < " ^ go (p_rel + 1) b)
     | Expr.Fle (a, b) ->
@@ -120,21 +124,30 @@ module Glsl = struct
     | Expr.Vec4_of_v3_f (v, f) -> "vec4(" ^ go p_low v ^ ", " ^ go p_low f ^ ")"
     | Expr.Vec4_of_v2_ff (v, f, g) ->
       "vec4(" ^ go p_low v ^ ", " ^ go p_low f ^ ", " ^ go p_low g ^ ")"
-    | Expr.V2add (a, b) -> paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
+    | Expr.V2add (a, b) ->
+      paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
     | Expr.V2sub (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
-    | Expr.V2mul (a, b) -> paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
-    | Expr.V2scale (s, v) -> paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
-    | Expr.V3add (a, b) -> paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
+    | Expr.V2mul (a, b) ->
+      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+    | Expr.V2scale (s, v) ->
+      paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
+    | Expr.V3add (a, b) ->
+      paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
     | Expr.V3sub (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
-    | Expr.V3mul (a, b) -> paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
-    | Expr.V3scale (s, v) -> paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
-    | Expr.V4add (a, b) -> paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
+    | Expr.V3mul (a, b) ->
+      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+    | Expr.V3scale (s, v) ->
+      paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
+    | Expr.V4add (a, b) ->
+      paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
     | Expr.V4sub (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
-    | Expr.V4mul (a, b) -> paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
-    | Expr.V4scale (s, v) -> paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
+    | Expr.V4mul (a, b) ->
+      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+    | Expr.V4scale (s, v) ->
+      paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
     | Expr.V2x v -> go p_post v ^ ".x"
     | Expr.V2y v -> go p_post v ^ ".y"
     | Expr.V3x v -> go p_post v ^ ".x"
@@ -302,15 +315,21 @@ module Glsl = struct
   let emit_vertex ~es (sh : (Shader.vertex_stage, _, _, _) Shader.t) : string =
     let b = Buffer.create 4096 in
     let addf fmt = Printf.ksprintf (Buffer.add_string b) fmt in
-    if es then
-      addf "#version 300 es\n\n%s" (emit_es_precision ())
-    else
-      addf "#version 330 core\n\n";
+    if es
+    then addf "#version 300 es\n\n%s" (emit_es_precision ())
+    else addf "#version 330 core\n\n";
     let location = ref 0 in
     List.iter
       (fun (Any typ, name) ->
          addf "layout(location = %d) in %s %s;\n" !location (Types.glsl_name typ) name;
-         location := !location + (match typ with Types.Mat2 -> 2 | Types.Mat3 -> 3 | Types.Mat4 -> 4 | _ -> 1))
+         location
+         := !location
+            +
+            match typ with
+            | Types.Mat2 -> 2
+            | Types.Mat3 -> 3
+            | Types.Mat4 -> 4
+            | _ -> 1)
       sh.attrs;
     List.iter
       (fun (Any typ, name) -> addf "uniform %s %s;\n" (Types.glsl_name typ) name)
@@ -328,10 +347,9 @@ module Glsl = struct
   let emit_fragment ~es (sh : (Shader.fragment_stage, _, _, _) Shader.t) : string =
     let b = Buffer.create 4096 in
     let addf fmt = Printf.ksprintf (Buffer.add_string b) fmt in
-    if es then
-      addf "#version 300 es\n\n%s" (emit_es_precision ())
-    else
-      addf "#version 330 core\n\n";
+    if es
+    then addf "#version 300 es\n\n%s" (emit_es_precision ())
+    else addf "#version 330 core\n\n";
     List.iter
       (fun (Any typ, name) -> addf "in %s %s;\n" (Types.glsl_name typ) name)
       (filter_varys sh.varys);
@@ -410,6 +428,7 @@ module Wgsl = struct
     | Expr.Int_const _
     | Expr.UInt_const _
     | Expr.Bool_const _
+    | Expr.Frag_coord
     | Expr.Var _ -> false
     | Expr.Fneg a -> uses_inverse_expr a
     | Expr.Ineg a -> uses_inverse_expr a
@@ -436,6 +455,7 @@ module Wgsl = struct
     | Expr.Normalize_v3 a -> uses_inverse_expr a
     | Expr.Normalize_v4 a -> uses_inverse_expr a
     | Expr.Abs_f a -> uses_inverse_expr a
+    | Expr.Dpdx_f a | Expr.Dpdy_f a | Expr.Fwidth_f a -> uses_inverse_expr a
     | Expr.Sign_f a -> uses_inverse_expr a
     | Expr.Floor a -> uses_inverse_expr a
     | Expr.Ceil a -> uses_inverse_expr a
@@ -614,24 +634,29 @@ module Wgsl = struct
     | Expr.UInt_const i -> string_of_int i ^ "u"
     | Expr.Bool_const b -> if b then "true" else "false"
     | Expr.Var (_, name) -> ref_of scope name
-    | Expr.Fadd (a, b) -> paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
+    | Expr.Frag_coord -> "input.position"
+    | Expr.Dpdx_f a -> "dpdx(" ^ go0 a ^ ")"
+    | Expr.Dpdy_f a -> "dpdy(" ^ go0 a ^ ")"
+    | Expr.Fwidth_f a -> "fwidth(" ^ go0 a ^ ")"
+    | Expr.Fadd (a, b) ->
+      paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
     | Expr.Fsub (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
-    | Expr.Fmul (a, b) -> paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+    | Expr.Fmul (a, b) ->
+      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
     | Expr.Fdiv (a, b) ->
       paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
     | Expr.Fneg a ->
-      paren ~prec:p_unary ~min_prec
-        ("-" ^ unary_minus_guard (go (p_unary + 1) a))
+      paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
     | Expr.Iadd (a, b) -> paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go p_add b)
     | Expr.Isub (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
-    | Expr.Imul (a, b) -> paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+    | Expr.Imul (a, b) ->
+      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
     | Expr.Idiv (a, b) ->
       paren ~prec:p_mul ~min_prec (go p_mul a ^ " / " ^ go (p_mul + 1) b)
     | Expr.Ineg a ->
-      paren ~prec:p_unary ~min_prec
-        ("-" ^ unary_minus_guard (go (p_unary + 1) a))
+      paren ~prec:p_unary ~min_prec ("-" ^ unary_minus_guard (go (p_unary + 1) a))
     | Expr.Flt (a, b) ->
       paren ~prec:p_rel ~min_prec (go (p_rel + 1) a ^ " < " ^ go (p_rel + 1) b)
     | Expr.Fle (a, b) ->
@@ -674,21 +699,30 @@ module Wgsl = struct
     | Expr.Vec4_of_v3_f (v, f) -> "vec4<f32>(" ^ go0 v ^ ", " ^ go0 f ^ ")"
     | Expr.Vec4_of_v2_ff (v, f, g) ->
       "vec4<f32>(" ^ go0 v ^ ", " ^ go0 f ^ ", " ^ go0 g ^ ")"
-    | Expr.V2add (a, b) -> paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
+    | Expr.V2add (a, b) ->
+      paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
     | Expr.V2sub (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
-    | Expr.V2mul (a, b) -> paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
-    | Expr.V2scale (s, v) -> paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
-    | Expr.V3add (a, b) -> paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
+    | Expr.V2mul (a, b) ->
+      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+    | Expr.V2scale (s, v) ->
+      paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
+    | Expr.V3add (a, b) ->
+      paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
     | Expr.V3sub (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
-    | Expr.V3mul (a, b) -> paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
-    | Expr.V3scale (s, v) -> paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
-    | Expr.V4add (a, b) -> paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
+    | Expr.V3mul (a, b) ->
+      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+    | Expr.V3scale (s, v) ->
+      paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
+    | Expr.V4add (a, b) ->
+      paren ~prec:p_add ~min_prec (go p_add a ^ " + " ^ go (p_add + 1) b)
     | Expr.V4sub (a, b) ->
       paren ~prec:p_add ~min_prec (go p_add a ^ " - " ^ go (p_add + 1) b)
-    | Expr.V4mul (a, b) -> paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
-    | Expr.V4scale (s, v) -> paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
+    | Expr.V4mul (a, b) ->
+      paren ~prec:p_mul ~min_prec (go p_mul a ^ " * " ^ go (p_mul + 1) b)
+    | Expr.V4scale (s, v) ->
+      paren ~prec:p_mul ~min_prec (go p_mul s ^ " * " ^ go (p_mul + 1) v)
     | Expr.V2x v -> go p_post v ^ ".x"
     | Expr.V2y v -> go p_post v ^ ".y"
     | Expr.V3x v -> go p_post v ^ ".x"
@@ -896,6 +930,20 @@ module Wgsl = struct
     Buffer.contents b
   ;;
 
+  let emit_fragment_input_struct varys_no_pos =
+    let b = Buffer.create 512 in
+    Buffer.add_string b "struct FragmentInput {\n";
+    Buffer.add_string b "  @builtin(position) position: vec4<f32>,\n";
+    List.iteri
+      (fun i (Any typ, n) ->
+         Buffer.add_string
+           b
+           (Printf.sprintf "  @location(%d) %s: %s,\n" i n (Types.wgsl_name typ)))
+      varys_no_pos;
+    Buffer.add_string b "}\n\n";
+    Buffer.contents b
+  ;;
+
   let emit_uniforms b ~group unifs =
     let data_unifs, tex_unifs = List.partition (fun (t, _) -> not (is_sampler t)) unifs in
     let binding = ref 0 in
@@ -904,7 +952,11 @@ module Wgsl = struct
       Buffer.add_string b "struct Uniforms {\n";
       List.iter
         (fun (Any typ, n) ->
-           let member_type = match typ with Types.Bool -> "u32" | _ -> Types.wgsl_name typ in
+           let member_type =
+             match typ with
+             | Types.Bool -> "u32"
+             | _ -> Types.wgsl_name typ
+           in
            Buffer.add_string b (Printf.sprintf "  %s: %s,\n" n member_type))
         data_unifs;
       Buffer.add_string b "}\n\n";
@@ -930,7 +982,12 @@ module Wgsl = struct
          | Some sk ->
            Buffer.add_string
              b
-             (Printf.sprintf "@group(%d) @binding(%d) var %s_sampler: %s;\n" group !binding n sk);
+             (Printf.sprintf
+                "@group(%d) @binding(%d) var %s_sampler: %s;\n"
+                group
+                !binding
+                n
+                sk);
            incr binding
          | None -> ())
       tex_unifs;
@@ -980,13 +1037,12 @@ module Wgsl = struct
     let b = Buffer.create 4096 in
     let addf fmt = Printf.ksprintf (Buffer.add_string b) fmt in
     let varys_no_pos = filter_varys sh.varys in
-    if varys_no_pos <> []
-    then Buffer.add_string b (emit_location_struct "FragmentInput" varys_no_pos);
+    Buffer.add_string b (emit_fragment_input_struct varys_no_pos);
     if sh.outs <> []
     then Buffer.add_string b (emit_location_struct "FragmentOutput" sh.outs);
     let data_unif_names, bool_unif_names = emit_uniforms b ~group:1 sh.unifs in
     if List.exists uses_inverse_stmt sh.body then Buffer.add_string b mat4_inverse_helper;
-    let params = if varys_no_pos <> [] then "input: FragmentInput" else "" in
+    let params = "input: FragmentInput" in
     let ret = if sh.outs <> [] then " -> FragmentOutput" else "" in
     addf "@fragment\nfn main(%s)%s {\n" params ret;
     if sh.outs <> [] then addf "  var output: FragmentOutput;\n";
@@ -1034,39 +1090,39 @@ let check_interface
   match check_uniforms v.unifs with
   | Error _ as err -> err
   | Ok () ->
-  let rec go i vs fs =
-    match vs, fs with
-    | [], [] -> Ok ()
-    | (vt, vn) :: vrest, (ft, fn) :: frest ->
-      if vn <> fn
-      then
+    let rec go i vs fs =
+      match vs, fs with
+      | [], [] -> Ok ()
+      | (vt, vn) :: vrest, (ft, fn) :: frest ->
+        if vn <> fn
+        then
+          Error
+            (Printf.sprintf
+               "varying mismatch at location %d: vertex outputs %S, fragment expects %S"
+               i
+               vn
+               fn)
+        else if not (Shader.equal_any_typ vt ft)
+        then
+          Error
+            (Printf.sprintf
+               "varying %S type mismatch: vertex outputs %s, fragment expects %s"
+               vn
+               (Shader.string_of_any_typ vt)
+               (Shader.string_of_any_typ ft))
+        else go (i + 1) vrest frest
+      | (_, vn) :: _, [] ->
         Error
           (Printf.sprintf
-             "varying mismatch at location %d: vertex outputs %S, fragment expects %S"
-             i
-             vn
+             "vertex shader outputs extra varying %S not consumed by fragment shader"
+             vn)
+      | [], (_, fn) :: _ ->
+        Error
+          (Printf.sprintf
+             "fragment shader expects varying %S not provided by vertex shader"
              fn)
-      else if not (Shader.equal_any_typ vt ft)
-      then
-        Error
-          (Printf.sprintf
-             "varying %S type mismatch: vertex outputs %s, fragment expects %s"
-             vn
-             (Shader.string_of_any_typ vt)
-             (Shader.string_of_any_typ ft))
-      else go (i + 1) vrest frest
-    | (_, vn) :: _, [] ->
-      Error
-        (Printf.sprintf
-           "vertex shader outputs extra varying %S not consumed by fragment shader"
-           vn)
-    | [], (_, fn) :: _ ->
-      Error
-        (Printf.sprintf
-           "fragment shader expects varying %S not provided by vertex shader"
-           fn)
-  in
-  go 0 v_varys f_varys
+    in
+    go 0 v_varys f_varys
 ;;
 
 let compile_vertex ?(backend = GLSL) (sh : (Shader.vertex_stage, _, _, _) Shader.t)
