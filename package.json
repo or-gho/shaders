@@ -1,0 +1,19 @@
+{
+  "name": "shaders-of-ocaml-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "web:build": "dune build @web",
+    "web:bundle": "npm run web:build && vite build --config web/vite.config.mjs",
+    "web:dev": "vite --config web/vite.config.mjs",
+    "web:test": "dune build @web && node web/browser_test.mjs"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.1",
+    "vite": "^8.4.0"
+  }
+}

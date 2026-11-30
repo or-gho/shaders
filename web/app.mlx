@@ -1,0 +1,464 @@
+open Webapi.Dom
+open Shaders_of_ocaml
+
+[@@react.component]
+let make () =
+  let string_of_shader_type = function
+    | Float -> "float" | Int -> "int" | UInt -> "uint" | Bool -> "bool"
+    | Vec2 -> "vec2" | Vec3 -> "vec3" | Vec4 -> "vec4"
+    | IVec2 -> "ivec2" | IVec3 -> "ivec3" | IVec4 -> "ivec4"
+    | UVec2 -> "uvec2" | UVec3 -> "uvec3" | UVec4 -> "uvec4"
+    | BVec2 -> "bvec2" | BVec3 -> "bvec3" | BVec4 -> "bvec4"
+    | Mat2 -> "mat2" | Mat3 -> "mat3" | Mat4 -> "mat4"
+    | Sampler2d -> "sampler2D" | Sampler3d -> "sampler3D"
+    | Sampler_cube -> "samplerCube" | Sampler2d_array -> "sampler2DArray"
+    | Sampler2d_shadow -> "sampler2DShadow" | Isampler2d -> "isampler2D"
+    | Usampler2d -> "usampler2D"
+  in
+  let string_of_shader_stage (stage : Shaders_of_ocaml.shader_stage) =
+    match stage with
+    | Vertex_stage -> "vertex"
+    | Fragment_stage -> "fragment"
+  in
+  let canvas_gl_ref = React.useRef Js.Nullable.null in
+  let canvas_gpu_ref = React.useRef Js.Nullable.null in
+  let (status, set_status) = React.useState (fun () -> "Initializing...")
+  and (angle, set_angle) = React.useState (fun () -> 0.5)
+  and (scene_name, set_scene_name) = React.useState (fun () -> "cube")
+  and (backend, set_backend) = React.useState (fun () -> "webgl")
+  and (yaw, set_yaw) = React.useState (fun () -> 0.0)
+  and (pitch, set_pitch) = React.useState (fun () -> 0.0)
+  and (zoom, set_zoom) = React.useState (fun () -> 1.0)
+  and (active_uniforms, set_active_uniforms) = React.useState (fun () -> [])
+  and (webgpu_failed, set_webgpu_failed) = React.useState (fun () -> false)
+  in
+  let scene_ref = React.useRef "cube" in
+  let drag_ref = React.useRef false in
+  let pointer_ref = React.useRef (0.0, 0.0) in
+  let render_epoch = React.useRef 0 in
+  let scene = Scene.scene_of_string scene_name in
+  let gl_program = Scene.program ~backend:GLSL_ES scene in
+  let wgsl_program = Scene.program ~backend:WGSL scene in
+  let webgpu_available = Webgpu.available () in
+  let angle_value = Js.Float.toString angle in
+  let effect_key =
+    String.concat ":"
+      [ scene_name; backend; Js.Float.toString angle; Js.Float.toString yaw
+      ; Js.Float.toString pitch; Js.Float.toString zoom
+      ]
+  in
+  let status_el = React.string status in
+  let brand_el = React.string "SHADERS OF OCAML / PLAYGROUND" in
+  let title_el = React.string "Shader Studio" in
+  let scene_backend_el = React.string "Scene and backend" in
+  let scene_label = React.string "Scene" in
+  let cube_label = React.string "Color cube" in
+  let lighting_label = React.string "Blinn-Phong lighting" in
+  let procedural_label = React.string "Derivative grid" in
+  let textured_label = React.string "Textured checkerboard" in
+  let fresnel_label = React.string "Fresnel rim lighting" in
+  let backend_label = React.string "Live backend" in
+  let webgl_option = React.string "WebGL2 · GLSL_ES" in
+  let webgpu_option = React.string "WebGPU · WGSL" in
+  let rotation_word = React.string "Rotation" in
+  let reset_label = React.string "Reset Camera" in
+  let hint_label = React.string "Drag to orbit · scroll to zoom" in
+  let live_preview_label = React.string "Live preview" in
+  let generated_label = React.string "GENERATED OUTPUT" in
+  let source_label = React.string "Shader source" in
+  let copy_label = React.string "Copy Source" in
+  let vertex_label = React.string "Vertex" in
+  let fragment_label = React.string "Fragment" in
+  let reflection_label = React.string "LIVE REFLECTION" in
+  let interface_label = React.string "Program interface" in
+  let attributes_label = React.string "Attributes" in
+  let uniforms_label = React.string "Uniforms" in
+  let name_label = React.string "Name" in
+  let location_label = React.string "Location" in
+  let type_label = React.string "Type" in
+  let stages_label = React.string "Stages" in
+  let gl_location_label = React.string "WebGL2 location" in
+  let wgsl_binding_label = React.string "WGSL group / binding" in
+  let reflection_backend_label = React.string "GLSL_ES / WGSL" in
+  let glsl_label = React.string "GLSL_ES" in
+  let wgsl_label = React.string "WGSL" in
+  let rotation_el = React.string ("Rotation: " ^ Js.Float.toFixed ~digits:2 angle) in
+  let gl_vertex = React.string gl_program.vertex in
+  let gl_fragment = React.string gl_program.fragment in
+  let wg_vertex = React.string wgsl_program.vertex in
+  let wg_fragment = React.string wgsl_program.fragment in
+  let backend_badge =
+    React.string
+      (if not webgpu_available then "WebGPU unavailable — WebGL2 fallback"
+       else if webgpu_failed then "WebGPU failed — WebGL2 fallback"
+       else if backend = "webgpu" then "WebGPU preview active"
+       else "WebGPU available")
+  in
+  let status_class =
+    if not webgpu_available || webgpu_failed then "badge warning" else "badge"
+  in
+  let gl_canvas_class =
+    if backend = "webgl" || not webgpu_available
+    then "preview-canvas active"
+    else "preview-canvas inactive"
+  in
+  let gpu_canvas_class =
+    if backend = "webgpu" && webgpu_available
+    then "preview-canvas active"
+    else "preview-canvas inactive"
+  in
+  let render_gl angle yaw pitch zoom =
+    match Js.Nullable.toOption canvas_gl_ref.current with
+    | None -> failwith "WebGL2 canvas is not mounted"
+    | Some canvas ->
+      (match Js.Nullable.toOption (Gl_herness.get_webgl2 canvas) with
+       | None -> failwith "WebGL2 is unavailable"
+       | Some gl ->
+         let rgba =
+           Scene.render_frame ~yaw ~pitch ~zoom gl ~scene:(Scene.scene_of_string scene_ref.current)
+             ~width:640 ~height:480 ~angle ~time:angle
+         in
+         let active = Scene.webgl_uniform_activity gl (Scene.scene_of_string scene_ref.current) in
+         rgba, active)
+  in
+  let render_frame angle =
+    let rgba, _ = render_gl angle 0.0 0.0 1.0 in
+    let r, g, b, a = rgba in
+    Printf.sprintf "%d,%d,%d,%d" r g b a
+  in
+  let render_webgpu_frame scene_name angle =
+    Scene.render_frame_webgpu ~scene:(Scene.scene_of_string scene_name) ~angle ~time:angle ()
+  in
+  let render_live angle =
+    render_epoch.current <- render_epoch.current + 1;
+    let epoch = render_epoch.current in
+    let camera_status =
+      Printf.sprintf "camera(yaw=%s pitch=%s zoom=%s)"
+        (Js.Float.toFixed ~digits:2 yaw)
+        (Js.Float.toFixed ~digits:2 pitch)
+        (Js.Float.toFixed ~digits:2 zoom)
+    in
+    try
+      let rgba, active = render_gl angle yaw pitch zoom in
+      set_active_uniforms (fun _ -> active);
+      if backend = "webgpu" && webgpu_available then
+        (match Js.Nullable.toOption canvas_gpu_ref.current with
+         | None ->
+           set_webgpu_failed (fun _ -> true);
+           set_status (fun _ -> "WebGPU canvas is not mounted; using WebGL2 fallback");
+           set_backend (fun _ -> "webgl")
+         | Some canvas ->
+           let promise =
+             Scene.render_canvas_webgpu ~yaw ~pitch ~zoom canvas
+               ~scene ~angle ~time:angle ()
+           in
+           let completion =
+             Js.Promise.then_
+               (fun _ ->
+                  if render_epoch.current = epoch then
+                    (
+                      set_webgpu_failed (fun _ -> false);
+                      set_status
+                        (fun _ ->
+                           "WebGPU preview active — scene: " ^ scene_name ^ " — " ^ camera_status)
+                    );
+                  Js.Promise.resolve "")
+               promise
+           in
+           let _ =
+             Js.Promise.catch
+               (fun _ ->
+                  if render_epoch.current = epoch then (
+                    set_webgpu_failed (fun _ -> true);
+                    set_status
+                      (fun _ -> "WebGPU rendering failed; WebGL2 fallback active");
+                    set_backend (fun _ -> "webgl"));
+                  Js.Promise.resolve "")
+               completion
+           in
+           ())
+      else if backend = "webgpu" then
+        set_status
+          (fun _ ->
+             let r, g, b, a = rgba in
+             Printf.sprintf "WebGPU unavailable — WebGL2 fallback active — rgba(%d,%d,%d,%d)" r g b a)
+      else
+        set_status
+          (fun _ ->
+             let r, g, b, a = rgba in
+             Printf.sprintf "WebGL2 active — scene: %s — %s — center pixel rgba(%d,%d,%d,%d)"
+               scene_name camera_status r g b a)
+    with
+    | Failure message -> set_status (fun _ -> message)
+    | error -> set_status (fun _ -> "Preview failed: " ^ Printexc.to_string error)
+  in
+  let on_angle_change event =
+    match Js.Json.decodeString ((React.Event.Form.target event)##value) with
+    | Some value -> set_angle (fun _ -> Js.Float.fromString value)
+    | None -> ()
+  in
+  let on_scene_change event =
+    match Js.Json.decodeString ((React.Event.Form.target event)##value) with
+    | Some value ->
+      scene_ref.current <- value;
+      set_scene_name (fun _ -> value)
+    | None -> ()
+  in
+  let on_backend_change event =
+    match Js.Json.decodeString ((React.Event.Form.target event)##value) with
+    | Some "webgpu" when webgpu_available -> set_backend (fun _ -> "webgpu")
+    | Some _ -> set_backend (fun _ -> "webgl")
+    | None -> ()
+  in
+  let on_mouse_down event =
+    drag_ref.current <- true;
+    pointer_ref.current <-
+      ( float_of_int (React.Event.Mouse.clientX event)
+      , float_of_int (React.Event.Mouse.clientY event) )
+  in
+  let on_mouse_move event =
+    if drag_ref.current then (
+      let last_x, last_y = pointer_ref.current in
+      let next_x = float_of_int (React.Event.Mouse.clientX event)
+      and next_y = float_of_int (React.Event.Mouse.clientY event) in
+      pointer_ref.current <- (next_x, next_y);
+      set_yaw (fun value -> value +. ((next_x -. last_x) *. 0.01));
+      set_pitch
+        (fun value ->
+           max (-1.45) (min 1.45 (value +. ((next_y -. last_y) *. 0.01))))
+    )
+  in
+  let on_mouse_up _ = drag_ref.current <- false in
+  let on_wheel event =
+    React.Event.Wheel.preventDefault event;
+    set_zoom
+      (fun value ->
+         max 0.35
+           (min 2.5
+              (value *. if React.Event.Wheel.deltaY event > 0.0 then 0.9 else 1.1)))
+  in
+  let on_reset_camera _ =
+    set_yaw (fun _ -> 0.0);
+    set_pitch (fun _ -> 0.0);
+    set_zoom (fun _ -> 1.0)
+  in
+  let source_text =
+    "// GLSL_ES vertex\n" ^ gl_program.vertex
+    ^ "\n// GLSL_ES fragment\n" ^ gl_program.fragment
+    ^ "\n// WGSL vertex\n" ^ wgsl_program.vertex
+    ^ "\n// WGSL fragment\n" ^ wgsl_program.fragment
+  in
+  let on_copy _ =
+    match Gl_herness.copy_source source_text with
+    | None -> set_status (fun _ -> "Clipboard unavailable — copy source manually")
+    | Some promise ->
+      let completion =
+        Js.Promise.then_
+          (fun () ->
+             set_status (fun _ -> "Shader sources copied to clipboard");
+             Js.Promise.resolve ())
+          promise
+      in
+      let _ =
+        Js.Promise.catch
+          (fun _ ->
+             set_status (fun _ -> "Clipboard write failed — copy source manually");
+             Js.Promise.resolve ())
+          completion
+      in
+      ()
+  in
+  let attribute_rows =
+    List.map
+      (fun (attribute : Shaders_of_ocaml.attribute) ->
+         let key = attribute.attribute_name in
+         let name = React.string attribute.attribute_name in
+         let location = React.string (string_of_int attribute.location) in
+         let ty = React.string (string_of_shader_type attribute.attribute_type) in
+         <tr key><td>name</td><td>location</td><td>ty</td></tr>)
+      gl_program.attributes
+    |> Array.of_list
+    |> React.array
+  in
+  let wgsl_binding uniform stage =
+    match
+      List.find_opt
+        (fun (b : Shaders_of_ocaml.resource_binding) ->
+           b.resource_name = uniform.uniform_name && b.resource_stage = stage)
+        wgsl_program.bindings
+    with
+    | Some b ->
+      (match b.resource_sampler_binding with
+      | Some sampler_binding ->
+        Printf.sprintf "group %d: bindings %d (texture), %d (sampler)"
+          b.resource_group b.resource_binding sampler_binding
+      | None ->
+        Printf.sprintf "group %d: binding %d (Uniforms.%s)"
+          b.resource_group b.resource_binding uniform.uniform_name)
+    | None -> "unbound"
+  in
+  let uniform_rows =
+    List.map
+      (fun (uniform : Shaders_of_ocaml.uniform) ->
+         let key = uniform.uniform_name in
+         let name = React.string uniform.uniform_name in
+         let ty = React.string (string_of_shader_type uniform.uniform_type) in
+         let stages =
+           React.string
+             (String.concat ", " (List.map string_of_shader_stage uniform.stages))
+         in
+         let gl_location =
+           let statuses =
+             List.filter_map
+               (fun stage ->
+                  match List.assoc_opt uniform.uniform_name active_uniforms with
+                  | Some true -> Some (string_of_shader_stage stage ^ ": active")
+                  | Some false -> Some (string_of_shader_stage stage ^ ": optimized out")
+                  | None -> None)
+               uniform.stages
+           in
+           React.string
+             (if statuses = [] then "pending" else String.concat ", " statuses)
+         in
+         let bindings =
+           uniform.stages
+           |> List.map (wgsl_binding uniform)
+           |> String.concat "; "
+           |> React.string
+         in
+         <tr key>
+           <td>name</td><td>ty</td><td>stages</td>
+           <td>gl_location</td><td>bindings</td>
+         </tr>)
+      wgsl_program.uniforms
+    |> Array.of_list
+    |> React.array
+  in
+  React.useEffect1
+    (fun () ->
+       Gl_herness.expose_render_frame render_frame;
+       Gl_herness.set_window_property window "__renderFrameWebGPU" render_webgpu_frame;
+       render_live angle;
+       None)
+    [| effect_key |];
+  <main className="studio">
+    <header className="topbar">
+      <div>
+        <p className="eyebrow">brand_el</p>
+        <h1>title_el</h1>
+      </div>
+      <span className=status_class>backend_badge</span>
+    </header>
+    <section className="workspace">
+      <aside className="sidebar">
+        <h2>scene_backend_el</h2>
+        <label>scene_label
+          <select id="scene" value=scene_name onChange=on_scene_change>
+            <option value="cube">cube_label</option>
+            <option value="lighting">lighting_label</option>
+            <option value="procedural">procedural_label</option>
+            <option value="textured">textured_label</option>
+            <option value="fresnel">fresnel_label</option>
+          </select>
+        </label>
+        <label>backend_label
+          <select id="backend" value=backend onChange=on_backend_change>
+            <option value="webgl">webgl_option</option>
+            <option value="webgpu">webgpu_option</option>
+          </select>
+        </label>
+        <label>rotation_word <span>rotation_el</span>
+          <input type_="range" min="0.0" max="6.28" step=0.05 value=angle_value onChange=on_angle_change />
+        </label>
+        <button id="reset-camera" onClick=on_reset_camera>reset_label</button>
+        <p className="hint">hint_label</p>
+        <pre id="status">status_el</pre>
+      </aside>
+      <section className="preview-panel">
+        <div className="panel-heading">
+          <h2>live_preview_label</h2>
+          <span className="badge">backend_badge</span>
+        </div>
+        <canvas
+          id="preview-webgl"
+          key="preview-webgl"
+          className=gl_canvas_class
+          ref=(ReactDOM.Ref.domRef canvas_gl_ref)
+          width="640"
+          height="480"
+          onMouseDown=on_mouse_down
+          onMouseMove=on_mouse_move
+          onMouseUp=on_mouse_up
+          onMouseLeave=on_mouse_up
+          onWheel=on_wheel
+        />
+        <canvas
+          id="preview-webgpu"
+          key="preview-webgpu"
+          className=gpu_canvas_class
+          ref=(ReactDOM.Ref.domRef canvas_gpu_ref)
+          width="640"
+          height="480"
+          onMouseDown=on_mouse_down
+          onMouseMove=on_mouse_move
+          onMouseUp=on_mouse_up
+          onMouseLeave=on_mouse_up
+          onWheel=on_wheel
+        />
+      </section>
+    </section>
+    <section className="inspector">
+      <div className="panel-heading">
+        <div><p className="eyebrow">generated_label</p><h2>source_label</h2></div>
+        <button onClick=on_copy>copy_label</button>
+      </div>
+      <div className="source-grid">
+        <section className="code-panel">
+          <h3>glsl_label <span>vertex_label</span></h3>
+          <pre>gl_vertex</pre>
+          <h3>fragment_label</h3>
+          <pre>gl_fragment</pre>
+        </section>
+        <section className="code-panel">
+          <h3>wgsl_label <span>vertex_label</span></h3>
+          <pre>wg_vertex</pre>
+          <h3>fragment_label</h3>
+          <pre>wg_fragment</pre>
+        </section>
+      </div>
+    </section>
+    <section className="inspector reflection">
+      <div className="panel-heading">
+        <div><p className="eyebrow">reflection_label</p><h2>interface_label</h2></div>
+        <span className="badge">reflection_backend_label</span>
+      </div>
+      <div className="source-grid">
+        <section className="code-panel">
+          <h3>attributes_label</h3>
+          <table>
+            <thead><tr><th>name_label</th><th>location_label</th><th>type_label</th></tr></thead>
+            <tbody>attribute_rows</tbody>
+          </table>
+        </section>
+        <section className="code-panel">
+          <h3>uniforms_label</h3>
+          <table>
+            <thead>
+              <tr>
+                <th>name_label</th><th>type_label</th><th>stages_label</th>
+                <th>gl_location_label</th><th>wgsl_binding_label</th>
+              </tr>
+            </thead>
+            <tbody>uniform_rows</tbody>
+          </table>
+        </section>
+      </div>
+    </section>
+  </main>
+
+let () =
+  match Document.getElementById "root" document with
+  | Some root_el ->
+    let root = ReactDOM.Client.createRoot root_el in
+    ReactDOM.Client.render root (React.createElement make ())
+  | None -> ()
