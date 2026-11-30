@@ -13,6 +13,7 @@ This is an **OCaml 5 + Melange + ReasonReact (`.mlx`)** project built with **Dun
 Before writing or modifying any code:
 1. Read `AGENT_CONTRACT.md` and follow its top-down contract and failure-classification rules.
 2. Read the relevant skill guide(s) in `.agents/skills/` for the files you are touching:
+   - Cross-cutting architectural audits and compiler/GPU boundary reviews -> read `.agents/skills/code-audit.md`
    - Editing `.ml` / `.mli` core logic -> read `.agents/skills/ocaml-idioms.md`
    - Editing Melange JS FFI or `.mlx` UI components -> read `.agents/skills/melange-mlx.md`
    - Editing `dune` files or `test/` suites -> read `.agents/skills/dune-testing.md`

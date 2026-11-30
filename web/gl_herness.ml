@@ -354,6 +354,119 @@ let read_center_pixel gl ~width ~height =
   , Js.Typed_array.Uint8Array.unsafe_get buf 3 )
 ;;
 
+(* ------------------------------------------------------------------ *)
+(* Declarative resource helpers                                        *)
+(* ------------------------------------------------------------------ *)
+
+let attribute_component_count = function
+  | Vec2 -> 2
+  | Vec3 -> 3
+  | Vec4 -> 4
+  | _ -> failwith "Scene attributes must be float vec2, vec3, or vec4"
+;;
+
+let create_rgba_texture
+      gl
+      ~width
+      ~height
+      ?(filter = linear)
+      ?(wrap = clamp_to_edge)
+      pixels
+  =
+  if Js.Typed_array.Uint8Array.length pixels <> width * height * 4
+  then failwith "RGBA texture pixels must contain width * height * 4 texels";
+  let texture =
+    match Js.Nullable.toOption (create_texture gl) with
+    | Some texture -> texture
+    | None -> failwith "WebGL failed to create texture"
+  in
+  bind_texture gl texture_2d texture;
+  tex_parameter_i gl texture_2d texture_min_filter filter;
+  tex_parameter_i gl texture_2d texture_mag_filter filter;
+  tex_parameter_i gl texture_2d texture_wrap_s wrap;
+  tex_parameter_i gl texture_2d texture_wrap_t wrap;
+  tex_image_2d gl texture_2d 0 rgba width height 0 rgba unsigned_byte pixels;
+  texture
+;;
+
+let create_interleaved_mesh gl attributes ~data ~expected_vertex_count =
+  let attributes =
+    List.sort
+      (fun (a : reflected_attribute) (b : reflected_attribute) ->
+         Stdlib.compare a.source_attribute.location b.source_attribute.location)
+      attributes
+  in
+  let stride_floats =
+    List.fold_left
+      (fun n (attr : reflected_attribute) ->
+         n + attribute_component_count attr.source_attribute.attribute_type)
+      0
+      attributes
+  in
+  if stride_floats = 0 then failwith "Scene program has no vertex attributes";
+  if Array.length data mod stride_floats <> 0
+  then failwith "Scene vertex data does not match its reflected layout";
+  if Array.length data / stride_floats <> expected_vertex_count
+  then failwith "Scene vertex data has an unexpected vertex count";
+  let vao = create_vertex_array gl in
+  bind_vertex_array gl vao;
+  let vbo = create_buffer gl in
+  bind_buffer gl array_buffer vbo;
+  buffer_data_f32 gl array_buffer (Js.Typed_array.Float32Array.make data) static_draw;
+  let offset = ref 0 in
+  List.iter
+    (fun (attr : reflected_attribute) ->
+       match attr.attribute_location with
+       | None ->
+         failwith
+           ("Scene attribute was optimized out: " ^ attr.source_attribute.attribute_name)
+       | Some location ->
+         let components =
+           attribute_component_count attr.source_attribute.attribute_type
+         in
+         enable_vertex_attrib_array gl location;
+         vertex_attrib_pointer
+           gl
+           location
+           components
+           float_type
+           false
+           (stride_floats * 4)
+           (!offset * 4);
+         offset := !offset + components)
+    attributes;
+  vao, Array.length data / stride_floats
+;;
+
+let uniform_loc (prog : linked_program) (name : string) : gl_uniform_location option =
+  Option.bind
+    (List.find_opt
+       (fun (binding : reflected_uniform) -> binding.source_uniform.uniform_name = name)
+       prog.uniforms)
+    (fun binding -> binding.uniform_location)
+;;
+
+let uniform_loc_any (prog : linked_program) (names : string list)
+  : gl_uniform_location option
+  =
+  List.fold_left
+    (fun acc name ->
+       match acc with
+       | Some _ -> acc
+       | None -> uniform_loc prog name)
+    None
+    names
+;;
+
+let sampler2d_locations (prog : linked_program) : gl_uniform_location list =
+  List.filter_map
+    (fun (binding : reflected_uniform) ->
+       match binding.source_uniform.uniform_type, binding.uniform_location with
+       | Sampler2d, Some location -> Some location
+       | _, _ -> None)
+    prog.uniforms
+;;
+
 let expose_render_frame render_frame =
   set_window_property window "__renderFrame" render_frame
 ;;

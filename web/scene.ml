@@ -452,19 +452,7 @@ type gpu =
 
 let gpu_cache : (Gl_herness.gl * scene * gpu) list ref = ref []
 
-let attribute_size = function
-  | Vec2 -> 2
-  | Vec3 -> 3
-  | Vec4 -> 4
-  | _ -> failwith "Scene attributes must be float vec2, vec3, or vec4"
-;;
-
 let make_checker_texture gl =
-  let texture =
-    match Js.Nullable.toOption (Gl_herness.create_texture gl) with
-    | Some texture -> texture
-    | None -> failwith "WebGL failed to create checker texture"
-  in
   let pixels = Js.Typed_array.Uint8Array.fromLength (8 * 8 * 4) in
   for y = 0 to 7 do
     for x = 0 to 7 do
@@ -476,138 +464,32 @@ let make_checker_texture gl =
       Js.Typed_array.Uint8Array.unsafe_set pixels (offset + 3) 255
     done
   done;
-  Gl_herness.bind_texture gl Gl_herness.texture_2d texture;
-  Gl_herness.tex_parameter_i
-    gl
-    Gl_herness.texture_2d
-    Gl_herness.texture_min_filter
-    Gl_herness.linear;
-  Gl_herness.tex_parameter_i
-    gl
-    Gl_herness.texture_2d
-    Gl_herness.texture_mag_filter
-    Gl_herness.linear;
-  Gl_herness.tex_parameter_i
-    gl
-    Gl_herness.texture_2d
-    Gl_herness.texture_wrap_s
-    Gl_herness.clamp_to_edge;
-  Gl_herness.tex_parameter_i
-    gl
-    Gl_herness.texture_2d
-    Gl_herness.texture_wrap_t
-    Gl_herness.clamp_to_edge;
-  Gl_herness.tex_image_2d
-    gl
-    Gl_herness.texture_2d
-    0
-    Gl_herness.rgba
-    8
-    8
-    0
-    Gl_herness.rgba
-    Gl_herness.unsigned_byte
-    pixels;
-  texture
+  Gl_herness.create_rgba_texture gl ~width:8 ~height:8 pixels
 ;;
 
 let setup gl scene =
   let src = program scene in
   let prog = Gl_herness.compile_and_link gl src in
-  let attributes =
-    List.sort
-      (fun (a : Gl_herness.reflected_attribute) (b : Gl_herness.reflected_attribute) ->
-         Stdlib.compare a.source_attribute.location b.source_attribute.location)
-      prog.attributes
-  in
-  let stride_floats =
-    List.fold_left
-      (fun n (attr : Gl_herness.reflected_attribute) ->
-         n + attribute_size attr.source_attribute.attribute_type)
-      0
-      attributes
-  in
   let data = vertex_data_for_scene scene in
-  if stride_floats = 0 then failwith "Scene program has no vertex attributes";
-  if Array.length data mod stride_floats <> 0
-  then failwith "Scene vertex data does not match its reflected layout";
   let expected_vertex_count = if scene = Textured then 6 else vertex_count in
-  if Array.length data / stride_floats <> expected_vertex_count
-  then failwith "Scene vertex data has an unexpected vertex count";
-  let vao = Gl_herness.create_vertex_array gl in
-  Gl_herness.bind_vertex_array gl vao;
-  let vbo = Gl_herness.create_buffer gl in
-  Gl_herness.bind_buffer gl Gl_herness.array_buffer vbo;
-  Gl_herness.buffer_data_f32
-    gl
-    Gl_herness.array_buffer
-    (Js.Typed_array.Float32Array.make data)
-    Gl_herness.static_draw;
-  let offset = ref 0 in
-  List.iter
-    (fun (attr : Gl_herness.reflected_attribute) ->
-       match attr.attribute_location with
-       | None ->
-         failwith
-           ("Scene attribute was optimized out: " ^ attr.source_attribute.attribute_name)
-       | Some location ->
-         let components = attribute_size attr.source_attribute.attribute_type in
-         Gl_herness.enable_vertex_attrib_array gl location;
-         Gl_herness.vertex_attrib_pointer
-           gl
-           location
-           components
-           Gl_herness.float_type
-           false
-           (stride_floats * 4)
-           (!offset * 4);
-         offset := !offset + components)
-    attributes;
-  let uniform_location name =
-    Option.bind
-      (List.find_opt
-         (fun (binding : Gl_herness.reflected_uniform) ->
-            binding.source_uniform.uniform_name = name)
-         prog.uniforms)
-      (fun binding -> binding.uniform_location)
+  let vao, vertex_count =
+    Gl_herness.create_interleaved_mesh gl prog.attributes ~data ~expected_vertex_count
   in
-  let sampler_locs =
-    List.filter_map
-      (fun (binding : Gl_herness.reflected_uniform) ->
-         match binding.source_uniform.uniform_type, binding.uniform_location with
-         | Sampler2d, Some location -> Some location
-         | Sampler2d, None -> None
-         | _, _ -> None)
-      prog.uniforms
-  in
+  let uniform_loc name = Gl_herness.uniform_loc prog name in
+  let sampler_locs = Gl_herness.sampler2d_locations prog in
   let texture = if sampler_locs <> [] then Some (make_checker_texture gl) else None in
   Gl_herness.enable gl Gl_herness.depth_test;
   { program = prog
   ; vao
-  ; mvp_loc =
-      (uniform_location "u_mvp"
-       |> fun x ->
-       match x with
-       | Some _ -> x
-       | None -> uniform_location "mvp")
-  ; time_loc =
-      (uniform_location "u_time"
-       |> fun x ->
-       match x with
-       | Some _ -> x
-       | None -> uniform_location "time")
-  ; model_loc =
-      (uniform_location "u_model"
-       |> fun x ->
-       match x with
-       | Some _ -> x
-       | None -> uniform_location "model")
-  ; camera_pos_loc = uniform_location "u_camera_pos"
-  ; light_dir_loc = uniform_location "u_light_dir"
-  ; rim_power_loc = uniform_location "u_rim_power"
+  ; mvp_loc = Gl_herness.uniform_loc_any prog [ "u_mvp"; "mvp" ]
+  ; time_loc = Gl_herness.uniform_loc_any prog [ "u_time"; "time" ]
+  ; model_loc = Gl_herness.uniform_loc_any prog [ "u_model"; "model" ]
+  ; camera_pos_loc = uniform_loc "u_camera_pos"
+  ; light_dir_loc = uniform_loc "u_light_dir"
+  ; rim_power_loc = uniform_loc "u_rim_power"
   ; sampler_locs
   ; texture
-  ; vertex_count = Array.length data / stride_floats
+  ; vertex_count
   }
 ;;
 
