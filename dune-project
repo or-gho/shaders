@@ -14,6 +14,10 @@
 
 (generate_opam_files true)
 
+(license MIT) ; or whichever applies
+(authors "argha")
+(maintainers "argha")
+(source (github or-gho/shaders))
 (package
  (name shaders_of_ocaml)
  (synopsis "Shader library for OCaml")
