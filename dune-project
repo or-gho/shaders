@@ -20,6 +20,7 @@
  (depends
   (alcotest :with-test)
   (qcheck :with-test)
+  ppxlib
   (melange :with-dev-setup)
   (mlx :with-dev-setup)
   (reason-react :with-dev-setup)
